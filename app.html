@@ -565,6 +565,7 @@ body { font-family:'Segoe UI',Arial,sans-serif; background:var(--bg); color:var(
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-functions-compat.js"></script>
 
 <script>
 function toast(msg,type){var el=document.getElementById('toast');if(!el){window.alert(msg);return;}el.textContent=msg;el.className='toast show '+(type||'info');clearTimeout(window._toastTimer);window._toastTimer=setTimeout(function(){el.className='toast';},3500);}
@@ -707,9 +708,22 @@ function updateEmailVerifUI() {
 
 function resendVerifEmail() {
   var user = firebase.auth().currentUser;
-  if (user) user.sendEmailVerification().then(function() {
+  if (!user) return;
+  var lang = 'fr';
+  try { lang = localStorage.getItem('lang') === 'ar' ? 'ar' : 'fr'; } catch(e) {}
+  var viaFirebase = function() { return user.sendEmailVerification(); };
+  var call;
+  try { call = firebase.functions().httpsCallable('sendVerificationEmail')({ lang: lang }); }
+  catch(e) { call = viaFirebase(); }
+  call.catch(function(e) {
+    if (e && e.code === 'functions/resource-exhausted') throw e;
+    return viaFirebase();
+  }).then(function() {
     toast('Email de confirmation renvoyé ! Vérifiez aussi vos spams.','ok');
-  }).catch(function(e) { toast('Erreur : ' + e.message,'err'); });
+  }).catch(function(e) {
+    if (e && e.code === 'functions/resource-exhausted') toast('Patientez une minute avant de renvoyer le lien.','err');
+    else toast('Erreur : ' + e.message,'err');
+  });
 }
 
 // ── USER INFO ──

@@ -95,11 +95,12 @@ async function chatMailAllowed(ticketRef, ticket, field) {
 // Petit gabarit HTML sobre, aux couleurs du site, avec un bouton vers l'espace perso.
 // Le detail (montant, motif, message complet, etc.) n'est jamais inclus dans l'email :
 // on incite l'utilisateur a se connecter sur son espace pour le consulter.
-function renderEmailHtml(lang, title, message) {
+function renderEmailHtml(lang, title, message, btnUrl, btnText) {
   const isAr = lang === "ar";
   const dir = isAr ? "rtl" : "ltr";
   const align = isAr ? "right" : "left";
-  const btnLabel = isAr ? "الدخول إلى مساحتي الشخصية" : "Accéder à mon espace";
+  const btnLabel = btnText || (isAr ? "الدخول إلى مساحتي الشخصية" : "Accéder à mon espace");
+  const btnHref = escapeHtml(btnUrl || (SITE_URL + "/auth.html"));
   const footer = isAr
     ? "AppDz Exchange — هذه رسالة آلية، الرجاء عدم الرد عليها."
     : "AppDz Exchange — Ceci est un message automatique, merci de ne pas y répondre.";
@@ -111,7 +112,7 @@ function renderEmailHtml(lang, title, message) {
       'box-shadow:0 2px 8px rgba(0,0,0,0.06);">' +
         '<h2 style="margin:0 0 12px;color:#1a2b4c;font-size:20px;">' + title + "</h2>" +
         '<p style="margin:0 0 20px;color:#3a4356;font-size:15px;line-height:1.6;">' + message + "</p>" +
-        '<a href="' + SITE_URL + '/auth.html" target="_blank" style="display:inline-block;' +
+        '<a href="' + btnHref + '" target="_blank" style="display:inline-block;' +
         "background:#1a56db;color:#ffffff;text-decoration:none;padding:12px 24px;" +
         'border-radius:8px;font-size:15px;font-weight:bold;">' + btnLabel + "</a>" +
       "</div>" +
@@ -167,6 +168,86 @@ async function sendUserNotification(to, lang, subject, title, message) {
     console.error("sendUserNotification error:", e);
   }
 }
+
+// Mail de confirmation d'inscription envoye via Resend (noreply@appdzexchange.com)
+// au lieu de l'expediteur Firebase par defaut, souvent classe en spam.
+// Le lien est genere cote serveur (Admin SDK) et envoye uniquement a l'adresse
+// du compte connecte. Au plus 1 envoi par minute et par utilisateur.
+const VERIF_COOLDOWN_MS = 60 * 1000;
+exports.sendVerificationEmail = functions
+  .runWith({ secrets: [RESEND_API_KEY] })
+  .https.onCall(async (data, context) => {
+    if (!context.auth) {
+      throw new functions.https.HttpsError("unauthenticated", "Connexion requise.");
+    }
+    // L'administrateur peut renvoyer le mail de confirmation a un utilisateur precis.
+    const isAdminCaller = context.auth.token && context.auth.token.email === ADMIN_EMAIL;
+    const uid = (isAdminCaller && data && typeof data.uid === "string" && data.uid) ? data.uid : context.auth.uid;
+    let lang = data && data.lang === "ar" ? "ar" : "fr";
+    if (uid !== context.auth.uid) {
+      try {
+        const us = await admin.firestore().collection("users").doc(uid).get();
+        if (us.exists && us.data().lang === "ar") lang = "ar";
+      } catch (e) {}
+    }
+    const user = await admin.auth().getUser(uid);
+    if (!user.email) {
+      throw new functions.https.HttpsError("failed-precondition", "Aucune adresse email.");
+    }
+    if (user.emailVerified) return { ok: true, already: true, email: user.email };
+
+    const ref = admin.firestore().collection("verifMail").doc(uid);
+    const snap = await ref.get();
+    const last = snap.exists ? Number(snap.data().at) || 0 : 0;
+    if (last && Date.now() - last < VERIF_COOLDOWN_MS) {
+      throw new functions.https.HttpsError("resource-exhausted", "Veuillez patienter une minute.");
+    }
+    // Quota Resend du jour presque atteint : on laisse le client utiliser l'envoi Firebase.
+    try {
+      const u = await admin.firestore().collection("config").doc("resendUsage").get();
+      const d = u.exists ? u.data() : {};
+      const now = new Date();
+      const dayKey = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0") + "-" + String(now.getUTCDate()).padStart(2, "0");
+      if (d.currentDay === dayKey && (d.sentToday || 0) >= 95) {
+        throw new functions.https.HttpsError("unavailable", "Quota du jour atteint.");
+      }
+    } catch (e) {
+      if (e instanceof functions.https.HttpsError) throw e;
+    }
+
+    const link = await admin.auth().generateEmailVerificationLink(user.email, {
+      url: SITE_URL + "/email-action.html?lang=" + lang,
+      handleCodeInApp: true,
+    });
+    const code = new URL(link).searchParams.get("oobCode");
+    if (!code) {
+      throw new functions.https.HttpsError("internal", "Lien de confirmation indisponible.");
+    }
+    const actionUrl = SITE_URL + "/email-action.html?mode=verifyEmail&oobCode=" +
+      encodeURIComponent(code) + "&lang=" + lang;
+
+    await ref.set({ at: Date.now() });
+    const isAr = lang === "ar";
+    const subject = isAr ? "تأكيد عنوان بريدك الإلكتروني — AppDz Exchange" : "Confirmez votre adresse e-mail — AppDz Exchange";
+    const title = isAr ? "تأكيد عنوان بريدك الإلكتروني" : "Confirmez votre adresse e-mail";
+    const message = isAr
+      ? "شكراً لتسجيلك في AppDz Exchange. اضغط على الزر أدناه لتأكيد عنوان بريدك الإلكتروني وتفعيل حسابك. إذا لم تقم بإنشاء هذا الحساب فتجاهل هذه الرسالة."
+      : "Merci de votre inscription sur AppDz Exchange. Cliquez sur le bouton ci-dessous pour confirmer votre adresse e-mail et activer votre compte. Si vous n'êtes pas à l'origine de cette inscription, ignorez ce message.";
+    const btn = isAr ? "تأكيد بريدي الإلكتروني" : "Confirmer mon e-mail";
+
+    const result = await getResend().emails.send({
+      from: SENDER,
+      to: user.email,
+      subject: subject,
+      html: renderEmailHtml(lang, title, message, actionUrl, btn),
+    });
+    if (result && result.error) {
+      console.error("sendVerificationEmail error:", result.error);
+      throw new functions.https.HttpsError("internal", "Envoi impossible.");
+    }
+    await incrementResendCounter();
+    return { ok: true, email: user.email };
+  });
 
 // Textes bilingues pour chaque changement de statut de transfert.
 // {nom} est remplace par le prenom/nom de l'utilisateur.

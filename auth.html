@@ -216,6 +216,7 @@ body[dir="rtl"] .lang-switcher-auth { right:auto; left:18px; }
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-functions-compat.js"></script>
 <script>
 function toast(msg,type){var el=document.getElementById('toast');if(!el){window.alert(msg);return;}el.textContent=msg;el.className='toast show '+(type||'info');clearTimeout(window._toastTimer);window._toastTimer=setTimeout(function(){el.className='toast';},3500);}
 var pageLoadTime = Date.now();
@@ -247,6 +248,24 @@ function sendOobCodeDirect(payload, lang){
   }).then(function(r){ return r.json(); }).then(function(data){
     if (data.error) { throw data.error; }
     return data;
+  });
+}
+
+// Mail de confirmation : d'abord via notre serveur (Resend, expediteur du site),
+// puis repli sur l'envoi Firebase par defaut si le serveur est indisponible.
+function sendVerifMail(user){
+  return user.getIdToken().then(function(idToken){
+    var settings = getActionCodeSettings();
+    var fallback = function(){
+      return sendOobCodeDirect({ requestType: 'VERIFY_EMAIL', idToken: idToken, continueUrl: settings.url, canHandleCodeInApp: true }, currentLang);
+    };
+    var call;
+    try { call = firebase.functions().httpsCallable('sendVerificationEmail')({ lang: currentLang }); }
+    catch(e) { return fallback(); }
+    return call.catch(function(e){
+      if (e && e.code === 'functions/resource-exhausted') throw e;
+      return fallback();
+    });
   });
 }
 
@@ -579,10 +598,9 @@ function doRegister() {
           { totalUsers: firebase.firestore.FieldValue.increment(1) }, { merge: true }
         ).catch(function(){});
         auth.languageCode = currentLang;
-        return user.getIdToken().then(function(idToken){
-          var settings = getActionCodeSettings();
-          return sendOobCodeDirect({ requestType: 'VERIFY_EMAIL', idToken: idToken, continueUrl: settings.url, canHandleCodeInApp: true }, currentLang);
-        });
+        // Le compte est deja cree : meme si l'envoi du mail echoue, on affiche l'ecran
+        // de verification (bouton "Renvoyer") plutot qu'une erreur d'inscription.
+        return sendVerifMail(user).catch(function(){});
       }).then(function() {
         isRegistering = false; setLoader('registerLoader', false);
         document.getElementById('verifEmailDisplay').textContent = email;
@@ -609,10 +627,13 @@ function handleResendVerif() {
   var user = auth.currentUser;
   if (user) {
     auth.languageCode = currentLang;
-    user.getIdToken().then(function(idToken){
-      var settings = getActionCodeSettings();
-      return sendOobCodeDirect({ requestType: 'VERIFY_EMAIL', idToken: idToken, continueUrl: settings.url, canHandleCodeInApp: true }, currentLang);
-    }).then(function() { toast(T[currentLang].resent,'ok'); });
+    sendVerifMail(user).then(function() { toast(T[currentLang].resent,'ok'); }).catch(function(e) {
+      if (e && e.code === 'functions/resource-exhausted') {
+        toast(currentLang === 'ar' ? 'يرجى الانتظار دقيقة قبل إعادة الإرسال' : 'Patientez une minute avant de renvoyer le lien.','err');
+      } else {
+        toast('Erreur : ' + ((e && e.message) || 'envoi impossible'),'err');
+      }
+    });
   }
 }
 function handleLogoutVerif() {

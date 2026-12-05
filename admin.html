@@ -1443,11 +1443,26 @@ function renderUsers(){
       '</div>'+
       '<div style="display:flex;flex-direction:column;gap:5px;flex-shrink:0;">'+
         '<button class="abtn a-view"     onclick="event.stopPropagation();showUserTx(\''+u.id+'\')">👁 Transferts</button>'+
+        '<button class="abtn a-view"     onclick="event.stopPropagation();resendVerifMail(\''+u.id+'\')">📧 Confirmation</button>'+
         blockBtn+
         '<button class="abtn a-del-user" onclick="event.stopPropagation();deleteUser(\''+u.id+'\')">🗑 Supprimer</button>'+
       '</div>'+
     '</div>';
   }).join('');
+}
+
+function resendVerifMail(uid){
+  var u=allUsers.find(function(x){return x.id===uid;});if(!u)return;
+  showCModal('📧','Renvoyer le mail de confirmation ?',
+    'Un mail de confirmation sera envoyé à '+escH(u.email||'cet utilisateur')+' depuis noreply@appdzexchange.com.',
+    'Envoyer',false,function(){
+      cloudFunctions.httpsCallable('sendVerificationEmail')({uid:uid})
+      .then(function(r){
+        var d=(r&&r.data)||{};
+        toast(d.already?'Cet utilisateur a déjà confirmé son e-mail':'Mail envoyé à '+(d.email||u.email),'ok');
+      })
+      .catch(function(e){toast('Erreur: '+e.message,'err');});
+  });
 }
 
 function blockUser(uid){
