@@ -1,0 +1,23 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAdmin() {
+      return request.auth != null && request.auth.token.email == "giftformenow@gmail.com";
+    }
+    // Capture du client : uniquement dans son propre dossier, une image, 10 Mo max, jamais remplacee
+    match /preuves/{txId}/{uid}/{file} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow create: if request.auth != null && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && resource == null
+        && file.matches('user_[0-9]+[.][A-Za-z0-9]{1,8}')
+        && request.resource.size > 0 && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*')
+        && !request.resource.contentType.matches('image/svg.*');
+    }
+    // Tout le reste (preuves Paysera, pieces jointes, suppression) : admin seul
+    match /{path=**} {
+      allow read, write: if isAdmin();
+    }
+  }
+}

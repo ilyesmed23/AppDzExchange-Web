@@ -5,149 +5,222 @@ service cloud.firestore {
     function isAdmin() {
       return request.auth != null && request.auth.token.email == "giftformenow@gmail.com";
     }
-    function isAuth() {
-      return request.auth != null;
+    function isAuth() { return request.auth != null; }
+    function isOwner(uid) { return isAuth() && request.auth.uid == uid; }
+    function settings() { return get(/databases/$(database)/documents/config/settings).data; }
+    // Coffre : solde, listes noires, reglages internes. Peut ne pas exister encore.
+    function vault() {
+      return exists(/databases/$(database)/documents/config/private)
+        ? get(/databases/$(database)/documents/config/private).data : {};
     }
-    function isOwner(uid) {
-      return isAuth() && request.auth.uid == uid;
-    }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function tx(id) { return get(/databases/$(database)/documents/transferts/$(id)).data; }
+    function txExists(id) { return exists(/databases/$(database)/documents/transferts/$(id)); }
+    function notBlocked() { return me().get('blocked', false) != true; }
+    function mailOk() { return request.auth.token.email_verified == true; }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
 
-    // ── CONFIG / PARAMÈTRES ──
+    // ── CONFIG ── settings = public (taux, limites, CCP, annonce). Tout le reste : admin seul.
     match /config/{doc} {
-      allow read: if true;
+      allow read: if doc == 'settings' || isAdmin();
       allow write: if isAdmin();
-      // Utilisateurs auth peuvent SEULEMENT incrémenter totalUsers
-      allow update: if isAuth() && !isAdmin()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalUsers']);
     }
 
     // ── UTILISATEURS ──
+    function payseraOk(p) {
+      return str(p, 200) && (p == '' || p.matches('^[^ @<>"]+@[^ @<>"]+[.][^ @<>"]+$'))
+        && !(p.lower() in vault().get('blockedPayseraEmails', []));
+    }
+    function ccpOk(c) { return c is string && c.matches('^([0-9]{10,20})?$'); }
     match /users/{uid} {
-      allow read:   if isOwner(uid) || isAdmin();
+      allow read: if isOwner(uid) || isAdmin();
       allow create: if isOwner(uid)
-        && request.resource.data.get('blocked', false) == false;
+        && request.resource.data.keys().hasOnly(['nom','email','emailPaysera','ccp','blocked','createdAt','lang'])
+        && request.resource.data.email == request.auth.token.email
+        && !(request.auth.token.email in vault().get('blockedEmails', []))
+        && request.resource.data.blocked == false
+        && str(request.resource.data.nom, 100)
+        && payseraOk(request.resource.data.emailPaysera)
+        && ccpOk(request.resource.data.ccp)
+        && request.resource.data.get('lang', 'fr') in ['fr', 'ar']
+        && request.resource.data.createdAt is timestamp;
       allow update: if isAdmin()
         || (isOwner(uid)
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blocked','vip']));
+            && changed().hasOnly(['nom','emailPaysera','ccp','lang','lastNotifRead','loginHistory'])
+            && (!changed().hasAny(['nom']) || str(request.resource.data.nom, 100))
+            && (!changed().hasAny(['emailPaysera']) || payseraOk(request.resource.data.emailPaysera))
+            && (!changed().hasAny(['ccp']) || ccpOk(request.resource.data.ccp))
+            && (!changed().hasAny(['lang']) || request.resource.data.lang in ['fr', 'ar'])
+            && (!changed().hasAny(['lastNotifRead']) || request.resource.data.lastNotifRead is timestamp)
+            && (!changed().hasAny(['loginHistory'])
+                || (request.resource.data.loginHistory is list && request.resource.data.loginHistory.size() <= 100)));
       allow delete: if isAdmin();
     }
 
-    // ── TRANSFERTS ──
+    // ── UNE SEULE DEMANDE A LA FOIS ──
+    // actifs/{uid} designe la derniere demande. Il ne peut changer que si elle est close, et au plus une fois par minute.
+    match /actifs/{uid} {
+      function fresh() {
+        return request.resource.data.keys().hasOnly(['tx','at'])
+          && request.resource.data.at == request.time
+          && request.resource.data.tx is string
+          && request.resource.data.tx.matches('^[A-Za-z0-9]{15,40}$')
+          && !txExists(request.resource.data.tx)
+          && getAfter(/databases/$(database)/documents/transferts/$(request.resource.data.tx)).data.userId == uid;
+      }
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isOwner(uid) && fresh();
+      allow update: if isOwner(uid) && fresh()
+        && request.time > resource.data.at + duration.value(60, 's')
+        && (!txExists(resource.data.tx) || tx(resource.data.tx).statut in ['terminee','rejetee','annulee']);
+      allow delete: if isAdmin();
+    }
+
+    // ── TRANSFERTS ── tout est recalcule ici, rien n'est cru sur parole
     match /transferts/{txId} {
-      allow read:   if isAdmin()
-        || (isAuth() && resource.data.userId == request.auth.uid);
-      allow create: if isAuth()
+      function amountOk(d, s) {
+        return d.montantEur is number && d.montantDzd is number && d.taux is number
+          && d.taux > 0 && d.taux == float(s.taux)
+          && d.montantEur >= float(s.get('minMontant', 20)) && d.montantEur <= float(s.get('maxMontant', 1000))
+          && d.montantDzd >= d.montantEur * d.taux - 1 && d.montantDzd <= d.montantEur * d.taux + 1;
+      }
+      function sameAsProfile(d, u) {
+        return d.nomUser == u.get('nom', '') && d.email == request.auth.token.email
+          && d.emailPaysera == u.get('emailPaysera', '') && d.emailPaysera != ''
+          && d.ccpUser == u.get('ccp', '')
+          && !(d.emailPaysera.lower() in vault().get('blockedPayseraEmails', []));
+      }
+      function proofUrl(u) {
+        return str(u, 1000) && u.matches('^https://firebasestorage[.]googleapis[.]com(:443)?/v0/b/appdzexchange[.]firebasestorage[.]app/o/preuves%2F' + txId + '%2F' + request.auth.uid + '%2F[A-Za-z0-9_.]+[?][A-Za-z0-9=&_-]+$');
+      }
+      function proofList(before, after) {
+        return after is list && after.size() == before.size() + 1 && after.size() <= 30
+          && after.hasAll(before)
+          && after[after.size() - 1].keys().hasOnly(['url','uploadedAt'])
+          && after[after.size() - 1].url == request.resource.data.preuveUserUrl
+          && after[after.size() - 1].uploadedAt is number;
+      }
+      function mine() { return isAuth() && resource.data.userId == request.auth.uid; }
+
+      allow read: if isAdmin() || mine();
+      allow create: if isAuth() && mailOk() && notBlocked()
+        && request.resource.data.keys().hasOnly(['userId','nomUser','email','emailPaysera','ccpUser','montantEur','montantDzd','taux','statut','createdAt'])
         && request.resource.data.userId == request.auth.uid
-        && request.resource.data.statut == 'a_valider';
+        && request.resource.data.statut == 'a_valider'
+        && request.resource.data.createdAt == request.time
+        && settings().get('maintenanceMode', false) != true
+        && amountOk(request.resource.data, settings())
+        && sameAsProfile(request.resource.data, me())
+        && getAfter(/databases/$(database)/documents/actifs/$(request.auth.uid)).data.tx == txId;
       allow update: if isAdmin()
-        // Annulation : a_valider ou en_attente → annulee
-        || (isAuth()
-            && resource.data.userId == request.auth.uid
-            && (resource.data.statut == 'a_valider' || resource.data.statut == 'en_attente')
+        // Annulation par le client
+        || (mine() && resource.data.statut in ['a_valider', 'en_attente']
             && request.resource.data.statut == 'annulee'
-            && request.resource.data.diff(resource.data).affectedKeys()
-                .hasOnly(['statut','motifAnnulation','annuleePar','updatedAt'])
-            && (!('annuleePar' in request.resource.data) || request.resource.data.annuleePar == 'client'))
-        // Envoi preuve : en_attente ou manque_info → preuve_envoyee
-        || (isAuth()
-            && resource.data.userId == request.auth.uid
-            && (resource.data.statut == 'en_attente' || resource.data.statut == 'manque_info')
+            && changed().hasOnly(['statut','motifAnnulation','annuleePar'])
+            && request.resource.data.annuleePar == 'client'
+            && str(request.resource.data.get('motifAnnulation', ''), 100))
+        // Envoi de la capture : un fichier depose par ce client, pour cet echange
+        || (mine() && resource.data.statut in ['en_attente', 'manque_info']
             && request.resource.data.statut == 'preuve_envoyee'
-            && request.resource.data.diff(resource.data).affectedKeys()
-                .hasOnly(['statut','preuveUserUrl','preuveUpdatedAt','preuveHistorique']))
-        // Marquer avis soumis sur transfert terminé
-        || (isAuth()
-            && resource.data.userId == request.auth.uid
-            && resource.data.statut == 'terminee'
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['avisSubmitted']));
+            && changed().hasOnly(['statut','preuveUserUrl','preuveUpdatedAt','preuveHistorique'])
+            && request.resource.data.preuveUpdatedAt == request.time
+            && proofUrl(request.resource.data.preuveUserUrl)
+            && proofList(resource.data.get('preuveHistorique', []), request.resource.data.preuveHistorique))
+        // Avis depose
+        || (mine() && resource.data.statut == 'terminee'
+            && changed().hasOnly(['avisSubmitted']) && request.resource.data.avisSubmitted == true);
       allow delete: if isAdmin();
     }
 
-    // ── CONVERSATIONS ──
-    // Ancien systeme de chat (remplace par les tickets) : plus utilise par le site.
-    match /conversations/{convId} {
-      allow read, write: if isAdmin();
-    }
+    // ── ANCIEN CHAT ── plus utilise
+    match /conversations/{id} { allow read, write: if isAdmin(); }
+    match /messages/{id} { allow read, write: if isAdmin(); }
 
-    // ── MESSAGES ──
-    // Ancien systeme de chat (remplace par les tickets) : plus utilise par le site.
-    match /messages/{msgId} {
-      allow read, write: if isAdmin();
-    }
-
-    // ── CONTACTS (formulaire public) ──
-    match /contacts/{contactId} {
+    // ── CONTACT (public) ──
+    match /contacts/{id} {
       allow create: if request.resource.data.keys().hasOnly(['nom','email','message','timestamp','lu'])
-        && request.resource.data.nom is string && request.resource.data.nom.size() <= 100
-        && request.resource.data.email is string && request.resource.data.email.size() <= 200
-        && request.resource.data.message is string && request.resource.data.message.size() <= 3000;
+        && str(request.resource.data.nom, 100) && str(request.resource.data.email, 200)
+        && str(request.resource.data.message, 3000) && request.resource.data.message != ''
+        && request.resource.data.timestamp == request.time && request.resource.data.lu == false;
       allow read, update, delete: if isAdmin();
     }
 
-    // ── VISITES ──
-    match /visits/{visitId} {
-      allow create, update: if true;
-      allow read, delete:   if isAdmin();
+    // ── VISITES ── on peut seulement ajouter une ligne courte
+    match /visits/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['ip','page','userAgent','timestamp','ts'])
+        && str(request.resource.data.ip, 60) && str(request.resource.data.get('page', ''), 60)
+        && str(request.resource.data.get('userAgent', ''), 300)
+        && request.resource.data.timestamp == request.time && request.resource.data.ts is number;
+      allow read, delete: if isAdmin();
     }
 
-    // ── TICKETS SUPPORT ──
+    // ── SUPPORT ──
     match /tickets/{ticketId} {
-      allow read:   if isAdmin()
-        || (isAuth() && resource.data.userId == request.auth.uid);
-      allow create: if isAuth()
-        && request.resource.data.userId == request.auth.uid
-        && request.resource.data.statut == 'ouvert'
+      function ticket() { return get(/databases/$(database)/documents/tickets/$(ticketId)).data; }
+      allow read: if isAdmin() || (isAuth() && resource.data.userId == request.auth.uid);
+      allow create: if isAuth() && notBlocked()
         && request.resource.data.keys().hasOnly(['userId','nom','email','objet','statut','createdAt','updatedAt','lastMessage','unreadAdmin','unreadUser'])
-        && request.resource.data.objet is string && request.resource.data.objet.size() <= 100;
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.nom == me().get('nom', '')
+        && request.resource.data.statut == 'ouvert'
+        && str(request.resource.data.objet, 100) && str(request.resource.data.lastMessage, 1000)
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && request.resource.data.unreadAdmin == 1 && request.resource.data.unreadUser == 0;
       allow update: if isAdmin()
-        || (isAuth()
-            && resource.data.userId == request.auth.uid
-            && request.resource.data.diff(resource.data).affectedKeys()
-                .hasOnly(['statut','updatedAt','unreadAdmin','unreadUser','lastMessage','lastMessageAt'])
-            // Réponse (statut inchangé) OU clôture du ticket
-            && (request.resource.data.statut == resource.data.statut
-                || request.resource.data.statut == 'cloture'));
+        || (isAuth() && resource.data.userId == request.auth.uid
+            && changed().hasOnly(['updatedAt','unreadAdmin','unreadUser','lastMessage'])
+            && request.resource.data.unreadAdmin is int && request.resource.data.unreadAdmin >= resource.data.unreadAdmin
+            && request.resource.data.unreadAdmin <= resource.data.unreadAdmin + 1
+            && (!changed().hasAny(['unreadUser']) || request.resource.data.unreadUser == 0)
+            && (!changed().hasAny(['updatedAt']) || request.resource.data.updatedAt == request.time)
+            && str(request.resource.data.get('lastMessage', ''), 1000));
       allow delete: if isAdmin();
 
-      // Messages du ticket
       match /messages/{msgId} {
-        allow read:  if isAdmin()
-          || (isAuth() && get(/databases/$(database)/documents/tickets/$(ticketId)).data.userId == request.auth.uid);
-        // Admin : tout. Client : uniquement sur SON ticket ouvert, en tant que 'user', texte seul.
-        allow create: if isAuth()
-          && get(/databases/$(database)/documents/tickets/$(ticketId)).data.statut != 'cloture'
-          && (isAdmin()
-              || (get(/databases/$(database)/documents/tickets/$(ticketId)).data.userId == request.auth.uid
-                  && request.resource.data.from == 'user'
-                  && request.resource.data.keys().hasOnly(['from','text','fileUrl','fileType','fileName','timestamp','readByAdmin','readByUser'])
-                  && request.resource.data.text is string
-                  && request.resource.data.text.size() <= 1000
-                  && request.resource.data.fileUrl == null));
-        // Admin : tout. Client : seulement marquer un message admin comme lu.
+        allow read: if isAdmin() || (isAuth() && ticket().userId == request.auth.uid);
+        allow create: if (isAdmin() && ticket().statut != 'cloture')
+          || (isAuth() && notBlocked() && ticket().statut != 'cloture' && ticket().userId == request.auth.uid
+              && request.resource.data.keys().hasOnly(['from','text','fileUrl','fileType','fileName','timestamp','readByAdmin','readByUser'])
+              && request.resource.data.from == 'user'
+              && str(request.resource.data.text, 1000) && request.resource.data.text != ''
+              && request.resource.data.fileUrl == null && request.resource.data.fileType == null && request.resource.data.fileName == null
+              && request.resource.data.timestamp == request.time && request.resource.data.readByAdmin == false);
         allow update: if isAdmin()
-          || (isAuth()
-              && get(/databases/$(database)/documents/tickets/$(ticketId)).data.userId == request.auth.uid
-              && resource.data.from == 'admin'
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readByUser']));
+          || (isAuth() && ticket().userId == request.auth.uid && resource.data.from == 'admin'
+              && changed().hasOnly(['readByUser']) && request.resource.data.readByUser == true);
         allow delete: if isAdmin();
       }
     }
 
-    // ── AVIS CLIENTS ──
-    match /avis/{avisId} {
-      allow read: if true;
-      allow create: if isAuth();
+    // ── AVIS ── un seul par echange termine ; publics seulement une fois valides
+    match /avis/{id} {
+      allow read: if resource.data.statut == 'publie' || isAdmin();
+      allow create: if isAuth()
+        && request.resource.data.keys().hasOnly(['userId','nom','ville','stars','text','statut','transferId','createdAt'])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.statut == 'pending'
+        && request.resource.data.stars is int && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+        && str(request.resource.data.nom, 110) && str(request.resource.data.ville, 30) && str(request.resource.data.text, 50)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.transferId is string && request.resource.data.transferId.matches('^[A-Za-z0-9]{1,40}$')
+        && tx(request.resource.data.transferId).userId == request.auth.uid
+        && tx(request.resource.data.transferId).statut == 'terminee'
+        && tx(request.resource.data.transferId).get('avisSubmitted', false) != true
+        && getAfter(/databases/$(database)/documents/transferts/$(request.resource.data.transferId)).data.avisSubmitted == true;
       allow update, delete: if isAdmin();
     }
 
-    // ── LOGS D'ERREURS JS (monitoring basique) ──
-    match /errorLogs/{logId} {
+    // ── ERREURS TECHNIQUES ──
+    match /errorLogs/{id} {
       allow read, delete: if isAdmin();
-      allow create: if request.resource.data.message is string
-        && request.resource.data.message.size() < 500
-        && request.resource.data.keys().hasOnly(['message','stack','url','page','userAgent','userId','createdAt']);
-      allow update: if false;
+      allow create: if request.resource.data.keys().hasOnly(['message','stack','url','page','userAgent','userId','createdAt'])
+        && str(request.resource.data.message, 500) && str(request.resource.data.get('stack', ''), 1000)
+        && str(request.resource.data.get('url', ''), 300) && str(request.resource.data.get('page', ''), 100)
+        && str(request.resource.data.get('userAgent', ''), 300)
+        && (request.resource.data.get('userId', null) == null || (isAuth() && request.resource.data.userId == request.auth.uid))
+        && request.resource.data.createdAt == request.time;
     }
-
   }
 }
