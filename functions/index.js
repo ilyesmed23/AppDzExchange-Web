@@ -1,10 +1,12 @@
-const functions = require("firebase-functions");
-const admin = require("firebase-admin");
+const functions = require("firebase-functions/v1");
+const { initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { Resend } = require("resend");
 const { defineSecret } = require("firebase-functions/params");
 const { onDocumentUpdated, onDocumentCreated } = require("firebase-functions/v2/firestore");
 
-admin.initializeApp();
+initializeApp();
 
 // Doit correspondre a la constante ADMIN utilisee dans admin.html
 const ADMIN_EMAIL = "giftformenow@gmail.com";
@@ -35,8 +37,8 @@ exports.deleteUserAccount = functions.https.onCall(async (data, context) => {
     );
   }
 
-  await admin.firestore().collection("users").doc(uid).delete().catch(() => {});
-  await admin.auth().deleteUser(uid);
+  await getFirestore().collection("users").doc(uid).delete().catch(() => {});
+  await getAuth().deleteUser(uid);
   return { ok: true };
 });
 
@@ -77,14 +79,14 @@ async function chatMailAllowed(ticketRef, ticket, field) {
   try {
     const last = ticket[field] && ticket[field].toMillis ? ticket[field].toMillis() : 0;
     if (last && Date.now() - last < CHAT_MAIL_COOLDOWN_MS) return false;
-    const u = await admin.firestore().collection("config").doc("resendUsage").get();
+    const u = await getFirestore().collection("config").doc("resendUsage").get();
     if (u.exists) {
       const d = u.data();
       const now = new Date();
       const dayKey = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0") + "-" + String(now.getUTCDate()).padStart(2, "0");
       if (d.currentDay === dayKey && (d.sentToday || 0) >= CHAT_DAILY_LIMIT) return false;
     }
-    await ticketRef.update({ [field]: admin.firestore.FieldValue.serverTimestamp() });
+    await ticketRef.update({ [field]: FieldValue.serverTimestamp() });
     return true;
   } catch (e) {
     console.error("chatMailAllowed error:", e);
@@ -129,8 +131,8 @@ async function incrementResendCounter() {
     var now = new Date();
     var monthKey = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
     var dayKey = monthKey + "-" + String(now.getUTCDate()).padStart(2, "0");
-    var ref = admin.firestore().collection("config").doc("resendUsage");
-    await admin.firestore().runTransaction(async (tx) => {
+    var ref = getFirestore().collection("config").doc("resendUsage");
+    await getFirestore().runTransaction(async (tx) => {
       var snap = await tx.get(ref);
       var data = snap.exists ? snap.data() : {};
       var sentMonth = (data.currentMonth === monthKey) ? (data.sentThisMonth || 0) + 1 : 1;
@@ -186,17 +188,17 @@ exports.sendVerificationEmail = functions
     let lang = data && data.lang === "ar" ? "ar" : "fr";
     if (uid !== context.auth.uid) {
       try {
-        const us = await admin.firestore().collection("users").doc(uid).get();
+        const us = await getFirestore().collection("users").doc(uid).get();
         if (us.exists && us.data().lang === "ar") lang = "ar";
       } catch (e) {}
     }
-    const user = await admin.auth().getUser(uid);
+    const user = await getAuth().getUser(uid);
     if (!user.email) {
       throw new functions.https.HttpsError("failed-precondition", "Aucune adresse email.");
     }
     if (user.emailVerified) return { ok: true, already: true, email: user.email };
 
-    const ref = admin.firestore().collection("verifMail").doc(uid);
+    const ref = getFirestore().collection("verifMail").doc(uid);
     const snap = await ref.get();
     const last = snap.exists ? Number(snap.data().at) || 0 : 0;
     if (last && Date.now() - last < VERIF_COOLDOWN_MS) {
@@ -204,7 +206,7 @@ exports.sendVerificationEmail = functions
     }
     // Quota Resend du jour presque atteint : on laisse le client utiliser l'envoi Firebase.
     try {
-      const u = await admin.firestore().collection("config").doc("resendUsage").get();
+      const u = await getFirestore().collection("config").doc("resendUsage").get();
       const d = u.exists ? u.data() : {};
       const now = new Date();
       const dayKey = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0") + "-" + String(now.getUTCDate()).padStart(2, "0");
@@ -215,7 +217,7 @@ exports.sendVerificationEmail = functions
       if (e instanceof functions.https.HttpsError) throw e;
     }
 
-    const link = await admin.auth().generateEmailVerificationLink(user.email, {
+    const link = await getAuth().generateEmailVerificationLink(user.email, {
       url: SITE_URL + "/email-action.html?lang=" + lang,
       handleCodeInApp: true,
     });
@@ -288,7 +290,7 @@ const TRANSFER_NOTICES = {
 // N'envoie un email que si le champ "statut" a reellement change et que
 // le nouveau statut fait partie de la liste ci-dessus.
 exports.onTransferStatusChanged = onDocumentUpdated(
-  { document: "transferts/{txId}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", document: "transferts/{txId}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const before = event.data.before.data();
     const after = event.data.after.data();
@@ -306,7 +308,7 @@ exports.onTransferStatusChanged = onDocumentUpdated(
     let lang = "fr";
     try {
       if (after.userId) {
-        const uSnap = await admin.firestore().collection("users").doc(after.userId).get();
+        const uSnap = await getFirestore().collection("users").doc(after.userId).get();
         if (uSnap.exists && uSnap.data().lang) lang = uSnap.data().lang;
       }
     } catch (e) {
@@ -326,13 +328,13 @@ exports.onTransferStatusChanged = onDocumentUpdated(
 // N'envoie un email que lorsque c'est l'ADMIN qui repond (from === 'admin'),
 // pour ne pas notifier l'utilisateur de ses propres messages.
 exports.onTicketAdminReply = onDocumentCreated(
-  { document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const msg = event.data.data();
     if (!msg || msg.from !== "admin") return;
 
     const ticketId = event.params.ticketId;
-    const ticketRef = admin.firestore().collection("tickets").doc(ticketId);
+    const ticketRef = getFirestore().collection("tickets").doc(ticketId);
     let ticket = null;
     try {
       const tSnap = await ticketRef.get();
@@ -347,7 +349,7 @@ exports.onTicketAdminReply = onDocumentCreated(
     let lang = "fr";
     try {
       if (ticket.userId) {
-        const uSnap = await admin.firestore().collection("users").doc(ticket.userId).get();
+        const uSnap = await getFirestore().collection("users").doc(ticket.userId).get();
         if (uSnap.exists && uSnap.data().lang) lang = uSnap.data().lang;
       }
     } catch (e) {
@@ -411,7 +413,7 @@ async function sendAdminNotification(subject, title, message) {
 
 // Notifie l'ADMIN qu'un nouvel utilisateur vient de s'inscrire.
 exports.onNewUserRegistered = onDocumentCreated(
-  { document: "users/{uid}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", document: "users/{uid}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const u = event.data.data();
     if (!u) return;
@@ -426,7 +428,7 @@ exports.onNewUserRegistered = onDocumentCreated(
 
 // Notifie l'ADMIN d'une nouvelle demande de transfert.
 exports.onNewTransferRequest = onDocumentCreated(
-  { document: "transferts/{txId}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", document: "transferts/{txId}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const tx = event.data.data();
     if (!tx) return;
@@ -443,13 +445,13 @@ exports.onNewTransferRequest = onDocumentCreated(
 // Notifie l'ADMIN d'un nouveau message utilisateur dans un ticket
 // (nouveau ticket ou reponse a un ticket existant).
 exports.onTicketUserMessage = onDocumentCreated(
-  { document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const msg = event.data.data();
     if (!msg || msg.from !== "user") return;
 
     const ticketId = event.params.ticketId;
-    const ticketRef = admin.firestore().collection("tickets").doc(ticketId);
+    const ticketRef = getFirestore().collection("tickets").doc(ticketId);
     let ticket = null;
     try {
       const tSnap = await ticketRef.get();
@@ -485,6 +487,6 @@ exports.setResendUsage = functions.https.onCall(async (data, context) => {
   var sentThisMonth = Number(data && data.sentThisMonth);
   if (!isNaN(sentToday)) { update.sentToday = sentToday; update.currentDay = dayKey; }
   if (!isNaN(sentThisMonth)) { update.sentThisMonth = sentThisMonth; update.currentMonth = monthKey; }
-  await admin.firestore().collection("config").doc("resendUsage").set(update, { merge: true });
+  await getFirestore().collection("config").doc("resendUsage").set(update, { merge: true });
   return { ok: true };
 });
