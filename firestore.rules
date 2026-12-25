@@ -160,17 +160,23 @@ service cloud.firestore {
       function ticket() { return get(/databases/$(database)/documents/tickets/$(ticketId)).data; }
       allow read: if isAdmin() || (isAuth() && resource.data.userId == request.auth.uid);
       allow create: if isAuth() && notBlocked()
-        && request.resource.data.keys().hasOnly(['userId','nom','email','objet','statut','createdAt','updatedAt','lastMessage','unreadAdmin','unreadUser'])
+        && request.resource.data.keys().hasOnly(['userId','nom','email','objet','statut','createdAt','updatedAt','lastMessage','unreadAdmin','unreadUser','sujet','lastFrom','waitSince'])
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.email == request.auth.token.email
         && request.resource.data.nom == me().get('nom', '')
         && request.resource.data.statut == 'ouvert'
         && str(request.resource.data.objet, 100) && str(request.resource.data.lastMessage, 1000)
         && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
-        && request.resource.data.unreadAdmin == 1 && request.resource.data.unreadUser == 0;
+        && request.resource.data.unreadAdmin == 1 && request.resource.data.unreadUser == 0
+        && request.resource.data.get('sujet', 'autre') in ['paiement', 'euros', 'compte', 'autre']
+        && request.resource.data.get('lastFrom', 'user') == 'user'
+        && request.resource.data.get('waitSince', request.time) == request.time;
       allow update: if isAdmin()
         || (isAuth() && resource.data.userId == request.auth.uid
-            && changed().hasOnly(['updatedAt','unreadAdmin','unreadUser','lastMessage'])
+            && changed().hasOnly(['updatedAt','unreadAdmin','unreadUser','lastMessage','typingUser','lastFrom','waitSince'])
+            && (!changed().hasAny(['typingUser']) || request.resource.data.typingUser == request.time)
+            && (!changed().hasAny(['lastFrom']) || request.resource.data.lastFrom == 'user')
+            && (!changed().hasAny(['waitSince']) || request.resource.data.waitSince == request.time)
             && request.resource.data.unreadAdmin is int && request.resource.data.unreadAdmin >= resource.data.unreadAdmin
             && request.resource.data.unreadAdmin <= resource.data.unreadAdmin + 1
             && (!changed().hasAny(['unreadUser']) || request.resource.data.unreadUser == 0)
@@ -178,14 +184,21 @@ service cloud.firestore {
             && str(request.resource.data.get('lastMessage', ''), 1000));
       allow delete: if isAdmin();
 
+      // Photo du client : seulement une image de son propre dossier dans le stockage du site
+      function chatPhoto(u) {
+        return str(u, 1000) && u.matches('^https://firebasestorage[.]googleapis[.]com(:443)?/v0/b/appdzexchange[.]firebasestorage[.]app/o/tickets%2F' + ticketId + '%2F' + request.auth.uid + '%2F[A-Za-z0-9_.]+[?][A-Za-z0-9=&_-]+$');
+      }
       match /messages/{msgId} {
         allow read: if isAdmin() || (isAuth() && ticket().userId == request.auth.uid);
         allow create: if (isAdmin() && ticket().statut != 'cloture')
           || (isAuth() && notBlocked() && ticket().statut != 'cloture' && ticket().userId == request.auth.uid
               && request.resource.data.keys().hasOnly(['from','text','fileUrl','fileType','fileName','timestamp','readByAdmin','readByUser'])
               && request.resource.data.from == 'user'
-              && str(request.resource.data.text, 1000) && request.resource.data.text != ''
-              && request.resource.data.fileUrl == null && request.resource.data.fileType == null && request.resource.data.fileName == null
+              && str(request.resource.data.text, 1000)
+              && ((request.resource.data.text != '' && request.resource.data.fileUrl == null && request.resource.data.fileType == null && request.resource.data.fileName == null)
+                || (chatPhoto(request.resource.data.fileUrl)
+                    && str(request.resource.data.fileType, 60) && request.resource.data.fileType.matches('^image/[a-z0-9.+-]+$') && !request.resource.data.fileType.matches('^image/svg.*')
+                    && str(request.resource.data.fileName, 20) && request.resource.data.fileName.matches('^photo[.][A-Za-z0-9]{1,8}$')))
               && request.resource.data.timestamp == request.time && request.resource.data.readByAdmin == false);
         allow update: if isAdmin()
           || (isAuth() && ticket().userId == request.auth.uid && resource.data.from == 'admin'
