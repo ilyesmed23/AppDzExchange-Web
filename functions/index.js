@@ -68,29 +68,56 @@ function escapeHtml(v) {
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-// Anti-spam du chat : au plus 1 email par ticket toutes les 5 minutes
-// (les messages suivants restent visibles dans l'espace admin / client),
-// et plus aucun email de chat si le quota Resend du jour est presque atteint
-// (on garde de la marge pour les emails de transfert).
-const CHAT_MAIL_COOLDOWN_MS = 5 * 60 * 1000;
+// Emails du chat : seulement si le message n'est pas lu.
+// 1. On attend 1 minute : si le message est lu entre-temps, aucun email.
+// 2. Un seul email tant que la conversation n'a pas ete ouverte
+//    (un rappel est possible 3 heures apres le dernier email).
+// 3. Plus aucun email de chat si le quota Resend du jour est presque atteint
+//    (on garde de la marge pour les emails de transfert).
+const CHAT_WAIT_MS = 60 * 1000;
+const CHAT_REMINDER_MS = 3 * 60 * 60 * 1000;
 const CHAT_DAILY_LIMIT = 80;
+const millis = (t) => (t && t.toMillis ? t.toMillis() : 0);
 
-async function chatMailAllowed(ticketRef, ticket, field) {
+// Vrai si un email est deja parti pour les messages non lus en cours
+async function chatAlreadyMailed(ticketRef, from, readField, last) {
+  if (!last || Date.now() - last >= CHAT_REMINDER_MS) return false;
+  const unread = await ticketRef.collection("messages").where("from", "==", from).where(readField, "==", false).get();
+  return unread.docs.some((m) => millis(m.data().timestamp) <= last);
+}
+
+// Attend, puis renvoie le ticket s'il faut envoyer un email, sinon null.
+async function chatMailTicket(event, from, readField, mailField) {
+  const db = getFirestore();
+  const ticketRef = db.collection("tickets").doc(event.params.ticketId);
   try {
-    const last = ticket[field] && ticket[field].toMillis ? ticket[field].toMillis() : 0;
-    if (last && Date.now() - last < CHAT_MAIL_COOLDOWN_MS) return false;
-    const u = await getFirestore().collection("config").doc("resendUsage").get();
+    const before = await ticketRef.get();
+    if (!before.exists) return null;
+    if (await chatAlreadyMailed(ticketRef, from, readField, millis(before.data()[mailField]))) return null;
+
+    await new Promise((resolve) => setTimeout(resolve, CHAT_WAIT_MS));
+
+    const msg = await event.data.ref.get();
+    if (!msg.exists || msg.data()[readField] === true) return null;
+
+    const u = await db.collection("config").doc("resendUsage").get();
     if (u.exists) {
       const d = u.data();
       const now = new Date();
       const dayKey = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0") + "-" + String(now.getUTCDate()).padStart(2, "0");
-      if (d.currentDay === dayKey && (d.sentToday || 0) >= CHAT_DAILY_LIMIT) return false;
+      if (d.currentDay === dayKey && (d.sentToday || 0) >= CHAT_DAILY_LIMIT) return null;
     }
-    await ticketRef.update({ [field]: FieldValue.serverTimestamp() });
-    return true;
+    // Transaction : si plusieurs messages arrivent ensemble, un seul envoie l'email
+    return await db.runTransaction(async (tr) => {
+      const t = await tr.get(ticketRef);
+      if (!t.exists) return null;
+      if (await chatAlreadyMailed(ticketRef, from, readField, millis(t.data()[mailField]))) return null;
+      tr.update(ticketRef, { [mailField]: FieldValue.serverTimestamp() });
+      return t.data();
+    });
   } catch (e) {
-    console.error("chatMailAllowed error:", e);
-    return true;
+    console.error("chatMailTicket error:", e);
+    return null;
   }
 }
 
@@ -328,23 +355,13 @@ exports.onTransferStatusChanged = onDocumentUpdated(
 // N'envoie un email que lorsque c'est l'ADMIN qui repond (from === 'admin'),
 // pour ne pas notifier l'utilisateur de ses propres messages.
 exports.onTicketAdminReply = onDocumentCreated(
-  { region: "europe-west1", document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", timeoutSeconds: 120, document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const msg = event.data.data();
     if (!msg || msg.from !== "admin") return;
 
-    const ticketId = event.params.ticketId;
-    const ticketRef = getFirestore().collection("tickets").doc(ticketId);
-    let ticket = null;
-    try {
-      const tSnap = await ticketRef.get();
-      if (!tSnap.exists) return;
-      ticket = tSnap.data();
-    } catch (e) {
-      console.error("ticket lookup error:", e);
-      return;
-    }
-    if (!(await chatMailAllowed(ticketRef, ticket, "lastUserMailAt"))) return;
+    const ticket = await chatMailTicket(event, "admin", "readByUser", "lastUserMailAt");
+    if (!ticket) return;
 
     let lang = "fr";
     try {
@@ -445,23 +462,13 @@ exports.onNewTransferRequest = onDocumentCreated(
 // Notifie l'ADMIN d'un nouveau message utilisateur dans un ticket
 // (nouveau ticket ou reponse a un ticket existant).
 exports.onTicketUserMessage = onDocumentCreated(
-  { region: "europe-west1", document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
+  { region: "europe-west1", timeoutSeconds: 120, document: "tickets/{ticketId}/messages/{msgId}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const msg = event.data.data();
     if (!msg || msg.from !== "user") return;
 
-    const ticketId = event.params.ticketId;
-    const ticketRef = getFirestore().collection("tickets").doc(ticketId);
-    let ticket = null;
-    try {
-      const tSnap = await ticketRef.get();
-      if (!tSnap.exists) return;
-      ticket = tSnap.data();
-    } catch (e) {
-      console.error("ticket lookup error:", e);
-      return;
-    }
-    if (!(await chatMailAllowed(ticketRef, ticket, "lastAdminMailAt"))) return;
+    const ticket = await chatMailTicket(event, "user", "readByAdmin", "lastAdminMailAt");
+    if (!ticket) return;
 
     const details =
       "De : " + (ticket.nom || "") + "\n" +
