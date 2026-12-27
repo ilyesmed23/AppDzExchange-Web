@@ -83,7 +83,28 @@ service cloud.firestore {
         return d.montantEur is number && d.montantDzd is number && d.taux is number
           && d.taux > 0 && d.taux == float(s.taux)
           && d.montantEur >= float(s.get('minMontant', 20)) && d.montantEur <= float(s.get('maxMontant', 1000))
-          && d.montantDzd >= d.montantEur * d.taux - 1 && d.montantDzd <= d.montantEur * d.taux + 1;
+          && priceOk(d, d.montantEur * d.taux, d.get('remise', 0));
+      }
+      // Prix = euros x taux, moins la remise d'un code promo que la base recalcule elle-meme
+      function priceOk(d, base, off) {
+        return d.montantDzd >= base - off - 1 && d.montantDzd <= base - off + 1
+          && (d.keys().hasAny(['promo','remise']) ? promoOk(d, base, off) : true);
+      }
+      function lower(a, b) { return a < b ? a : b; }
+      function rawOff(p, base, eur) {
+        return p.type == 'pct' ? (p.maxDzd > 0 ? lower(base * p.val / 100.0, p.maxDzd) : base * p.val / 100.0)
+          : p.type == 'taux' ? eur * p.val : p.val;
+      }
+      function promoOk(d, base, off) {
+        let p = get(/databases/$(database)/documents/promos/$(d.promo)).data;
+        let want = lower(rawOff(p, base, d.montantEur), base / 2.0);
+        return d.promo is string && off is number && off > 0
+          && off >= want - 1 && off <= want + 1
+          && d.montantEur >= p.minEur
+          && p.pour in ['', request.auth.token.email]
+          && (p.first != true || me().get('aEchange', false) != true)
+          && getAfter(/databases/$(database)/documents/promos/$(d.promo)/clients/$(request.auth.uid)).data.tx == txId
+          && getAfter(/databases/$(database)/documents/promos/$(d.promo)/paysera/$(d.emailPaysera.lower())).data.tx == txId;
       }
       function sameAsProfile(d, u) {
         return d.nomUser == u.get('nom', '') && d.email == request.auth.token.email
@@ -105,7 +126,7 @@ service cloud.firestore {
 
       allow read: if isAdmin() || mine();
       allow create: if isAuth() && mailOk() && notBlocked()
-        && request.resource.data.keys().hasOnly(['userId','nomUser','email','emailPaysera','ccpUser','montantEur','montantDzd','taux','statut','createdAt'])
+        && request.resource.data.keys().hasOnly(['userId','nomUser','email','emailPaysera','ccpUser','montantEur','montantDzd','taux','statut','createdAt','promo','remise'])
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.statut == 'a_valider'
         && request.resource.data.createdAt == request.time
@@ -131,6 +152,60 @@ service cloud.firestore {
         || (mine() && resource.data.statut == 'terminee'
             && changed().hasOnly(['avisSubmitted']) && request.resource.data.avisSubmitted == true);
       allow delete: if isAdmin();
+    }
+
+    // ── CODES PROMO ── crees par l'admin. Un client ne peut que compter SA demande, une seule fois,
+    // et rendre son utilisation s'il annule. Aucun client ne peut voir la liste des codes.
+    match /promos/{code} {
+      function txAfter(id) { return getAfter(/databases/$(database)/documents/transferts/$(id)).data; }
+      function claim() { return getAfter(/databases/$(database)/documents/promos/$(code)/clients/$(request.auth.uid)).data; }
+      function promoOpen(p) {
+        return p.actif == true && (p.start == null || request.time >= p.start) && (p.end == null || request.time <= p.end)
+          && (p.maxUses == 0 || p.uses < p.maxUses);
+      }
+      function opening(id) { return !txExists(id) && txAfter(id).promo == code && txAfter(id).userId == request.auth.uid; }
+      function cancelling(id) {
+        return tx(id).userId == request.auth.uid && tx(id).promo == code
+          && tx(id).statut in ['a_valider', 'en_attente'] && txAfter(id).statut == 'annulee';
+      }
+      allow get: if isAdmin() || (isAuth() && resource.data.pour in ['', request.auth.token.email]);
+      allow list, create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (isAuth() && changed().hasOnly(['uses'])
+            && ((request.resource.data.uses == resource.data.uses + 1 && promoOpen(resource.data) && opening(claim().tx))
+              || (request.resource.data.uses == resource.data.uses - 1 && cancelling(claim().tx))));
+
+      match /clients/{uid} {
+        function promo() { return get(/databases/$(database)/documents/promos/$(code)).data; }
+        function counted(d) { return getAfter(/databases/$(database)/documents/promos/$(code)).data.uses == promo().uses + d; }
+        allow read, delete: if isAdmin();
+        allow get: if isOwner(uid);
+        // Le compteur du code bouge en meme temps, et c'est sa regle (ci-dessus) qui verifie la demande.
+        // Limite Google : 20 lectures par envoi, donc on ne la relit pas ici.
+        allow create: if isAdmin() || (isOwner(uid) && request.resource.data.keys().hasOnly(['n','tx'])
+          && request.resource.data.n == 1 && request.resource.data.tx is string && counted(1));
+        allow update: if isAdmin() || (isOwner(uid) && request.resource.data.keys().hasOnly(['n','tx'])
+          && request.resource.data.tx is string
+          && ((request.resource.data.n == resource.data.n + 1
+                && (promo().perClient == 0 || request.resource.data.n <= promo().perClient) && counted(1))
+            || (request.resource.data.n == resource.data.n - 1 && request.resource.data.tx == resource.data.tx && counted(-1))));
+      }
+      // Un compteur par compte Paysera : un 2e compte sur le site avec le meme Paysera est reconnu
+      match /paysera/{mail} {
+        function limitPay() { return get(/databases/$(database)/documents/promos/$(code)).data.get('perPay', 0); }
+        function using(id) {
+          let t = txAfter(id);
+          return t.userId == request.auth.uid && t.promo == code && t.emailPaysera.lower() == mail;
+        }
+        function shape() { return request.resource.data.keys().hasOnly(['n','tx']) && request.resource.data.tx is string; }
+        allow read, delete: if isAdmin();
+        allow get: if isAuth() && me().get('emailPaysera', '').lower() == mail;
+        allow create: if isAdmin() || (isAuth() && shape() && request.resource.data.n == 1 && using(request.resource.data.tx));
+        allow update: if isAdmin() || (isAuth() && shape()
+          && ((request.resource.data.n == resource.data.n + 1 && using(request.resource.data.tx)
+                && (limitPay() == 0 || request.resource.data.n <= limitPay()))
+            || (request.resource.data.n == resource.data.n - 1 && using(request.resource.data.tx) && cancelling(request.resource.data.tx))));
+      }
     }
 
     // ── ANCIEN CHAT ── plus utilise
