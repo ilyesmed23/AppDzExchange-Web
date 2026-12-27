@@ -36,7 +36,9 @@ service cloud.firestore {
     match /users/{uid} {
       allow read: if isOwner(uid) || isAdmin();
       allow create: if isOwner(uid)
-        && request.resource.data.keys().hasOnly(['nom','email','emailPaysera','ccp','blocked','createdAt','lang'])
+        && request.resource.data.keys().hasOnly(['nom','email','emailPaysera','ccp','blocked','createdAt','lang','ref'])
+        // Code du parrain, tel que tape. Le lien reel (champ "parrain") est pose par le serveur seul.
+        && request.resource.data.get('ref', 'AAAA').matches('^[A-Z0-9]{4,12}$')
         && request.resource.data.email == request.auth.token.email
         && !(request.auth.token.email in vault().get('blockedEmails', []))
         && request.resource.data.blocked == false
@@ -104,6 +106,7 @@ service cloud.firestore {
           && d.montantEur >= p.minEur
           && p.pour in ['', request.auth.token.email]
           && (p.first != true || me().get('aEchange', false) != true)
+          && (p.get('filleul', false) != true || me().get('parrain', '') != '')
           && getAfter(/databases/$(database)/documents/promos/$(d.promo)/clients/$(request.auth.uid)).data.tx == txId
           && getAfter(/databases/$(database)/documents/promos/$(d.promo)/paysera/$(d.emailPaysera.lower())).data.tx == txId;
       }
@@ -170,7 +173,9 @@ service cloud.firestore {
           && tx(id).statut in ['a_valider', 'en_attente'] && txAfter(id).statut == 'annulee';
       }
       allow get: if isAdmin() || (isAuth() && resource.data.pour in ['', request.auth.token.email]);
-      allow list, create, delete: if isAdmin();
+      // Un client peut lister seulement les codes a son nom (recompenses de parrainage)
+      allow list: if isAdmin() || (isAuth() && resource.data.pour == request.auth.token.email);
+      allow create, delete: if isAdmin();
       allow update: if isAdmin()
         || (isAuth() && changed().hasOnly(['uses'])
             && ((request.resource.data.uses == resource.data.uses + 1 && promoOpen(resource.data) && opening(claim().tx))
@@ -207,6 +212,13 @@ service cloud.firestore {
                 && (limitPay() == 0 || request.resource.data.n <= limitPay()))
             || (request.resource.data.n == resource.data.n - 1 && using(request.resource.data.tx) && cancelling(request.resource.data.tx))));
       }
+    }
+
+    // ── PARRAINAGE ── tout est ecrit par le serveur. Le parrain voit ses filleuls, personne d'autre.
+    match /parrains/{code} { allow read, write: if isAdmin(); }
+    match /parrainages/{uid} {
+      allow read: if isAdmin() || (isAuth() && resource.data.parrain == request.auth.uid);
+      allow write: if isAdmin();
     }
 
     // ── NOTIFICATIONS DE L'ADMIN AUX CLIENTS ──

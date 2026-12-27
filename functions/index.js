@@ -1,7 +1,7 @@
 const functions = require("firebase-functions/v1");
 const { initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
-const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestore");
 const { Resend } = require("resend");
 const { defineSecret } = require("firebase-functions/params");
 const { onDocumentUpdated, onDocumentCreated } = require("firebase-functions/v2/firestore");
@@ -629,6 +629,168 @@ exports.continueEnvois = onSchedule(
     const s = await getFirestore().collection("envois").where("statut", "in", ["nouveau", "en_cours"]).get();
     const docs = s.docs.sort((a, b) => millis(a.data().createdAt) - millis(b.data().createdAt));
     if (docs.length) await envoiProcess(docs[0].ref); // le plus ancien d'abord, les autres suivent
+  }
+);
+
+/* ──────────────────────────────────────────────────────────────────────
+ * Parrainage. Reglages dans config/settings.parrainage (page "Parrainage" de l'admin).
+ * - parrains/{code} -> uid du parrain
+ * - parrainages/{uid du filleul} -> suivi : inscrit, recompense ou refuse
+ * - La reduction du filleul est le code promo PARRAINAGE, verifie par firestore.rules.
+ * - La recompense du parrain est un code promo a son nom, cree ici quand l'echange
+ *   du filleul est termine. Jamais a l'inscription.
+ * ────────────────────────────────────────────────────────────────────── */
+const PARRAIN_PROMO = "PARRAINAGE";
+const randomCode = (n) => Array.from(require("crypto").randomBytes(n), (x) => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[x % 31]).join("");
+async function parrainCfg() {
+  const s = await getFirestore().collection("config").doc("settings").get();
+  const c = (s.exists && s.data().parrainage) || {};
+  return c.actif === true ? c : null;
+}
+const prenom = (nom) => {
+  const p = String(nom || "").trim().split(/\s+/).filter(Boolean);
+  return (p[0] || "Client").slice(0, 20) + (p[1] ? " " + p[1][0].toUpperCase() + "." : "");
+};
+
+// Donne au client connecte son code de parrain (cree au premier appel)
+exports.monCodeParrain = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError("unauthenticated", "Connexion requise.");
+  if (context.auth.token.email_verified !== true) throw new functions.https.HttpsError("failed-precondition", "E-mail non confirme.");
+  if (!(await parrainCfg())) throw new functions.https.HttpsError("failed-precondition", "Parrainage ferme.");
+  const db = getFirestore();
+  const ref = db.collection("users").doc(context.auth.uid);
+  for (let i = 0; i < 5; i++) {
+    const code = await db.runTransaction(async (tr) => {
+      const u = await tr.get(ref);
+      if (!u.exists || u.data().blocked === true) throw new functions.https.HttpsError("permission-denied", "Compte refuse.");
+      if (u.data().codeParrain) return u.data().codeParrain;
+      const name = String(u.data().nom || "").normalize("NFD").toUpperCase().split(/\s+/)[0].replace(/[^A-Z]/g, "").slice(0, 8);
+      const c = (name.length >= 2 ? name : "AMI") + randomCode(4);
+      const r = db.collection("parrains").doc(c);
+      if ((await tr.get(r)).exists) return "";
+      tr.set(r, { uid: ref.id });
+      tr.update(ref, { codeParrain: c });
+      return c;
+    });
+    if (code) return { code: code };
+  }
+  throw new functions.https.HttpsError("internal", "Reessayez.");
+});
+
+// Inscription avec un code de parrain
+exports.onParrainInscrit = onDocumentCreated(
+  { region: "europe-west1", document: "users/{uid}" },
+  async (event) => {
+    const u = event.data && event.data.data();
+    if (!u || typeof u.ref !== "string" || !/^[A-Z0-9]{4,12}$/.test(u.ref) || !(await parrainCfg())) return;
+    const db = getFirestore();
+    const uid = event.params.uid;
+    const p = await db.collection("parrains").doc(u.ref).get();
+    if (!p.exists || p.data().uid === uid) return;
+    const parrain = await db.collection("users").doc(p.data().uid).get();
+    if (!parrain.exists || parrain.data().blocked === true) return;
+    await db.runTransaction(async (tr) => {
+      const me = db.collection("users").doc(uid);
+      const suivi = db.collection("parrainages").doc(uid);
+      const [a, b] = [await tr.get(me), await tr.get(suivi)];
+      if (!a.exists || b.exists) return;
+      tr.update(me, { parrain: parrain.id });
+      tr.set(suivi, { parrain: parrain.id, nomParrain: parrain.data().nom || "", filleul: prenom(a.data().nom), statut: "inscrit", createdAt: FieldValue.serverTimestamp() });
+    });
+  }
+);
+
+// '' = tout est bon, sinon la raison du refus
+async function parrainRefus(tx, uid, parrain, cfg) {
+  const db = getFirestore();
+  const low = (v) => String(v || "").trim().toLowerCase();
+  if (!parrain.exists || parrain.data().blocked === true) return "bloque";
+  const p = parrain.data();
+  if (tx.ccpUser && tx.ccpUser === p.ccp) return "meme_ccp";
+  if (low(tx.emailPaysera) === low(p.emailPaysera)) return "meme_paysera";
+  // Le Paysera ou le CCP a deja servi a un autre compte : ce n'est pas un nouveau client
+  const q = [];
+  for (const m of new Set([tx.emailPaysera, low(tx.emailPaysera)])) if (m) q.push(db.collection("transferts").where("emailPaysera", "==", m).get());
+  if (tx.ccpUser) q.push(db.collection("transferts").where("ccpUser", "==", tx.ccpUser).get());
+  for (const s of await Promise.all(q)) {
+    if (s.docs.some((d) => d.data().userId !== uid && d.data().statut === "terminee")) return "deja_client";
+  }
+  const max = Number(cfg.maxMois) || 0;
+  if (max) {
+    const s = await db.collection("parrainages").where("parrain", "==", parrain.id).where("mois", "==", new Date().toISOString().slice(0, 7)).get();
+    if (s.size >= max) return "limite";
+  }
+  return "";
+}
+
+exports.onParrainEchange = onDocumentUpdated(
+  { region: "europe-west1", document: "transferts/{txId}" },
+  async (event) => {
+    const before = event.data.before.data();
+    const tx = event.data.after.data();
+    if (!before || !tx || before.statut === tx.statut || !tx.userId) return;
+    const db = getFirestore();
+    const txId = event.params.txId;
+    const suivi = db.collection("parrainages").doc(tx.userId);
+
+    // L'admin revient en arriere : la recompense est retiree si elle n'a pas servi
+    if (before.statut === "terminee") {
+      await db.runTransaction(async (tr) => {
+        const s = await tr.get(suivi);
+        if (!s.exists || s.data().statut !== "recompense" || s.data().tx !== txId) return;
+        const r = db.collection("promos").doc(s.data().promo);
+        const p = await tr.get(r);
+        if (p.exists && p.data().uses > 0) return;
+        if (p.exists) tr.delete(r);
+        tr.update(suivi, { statut: "inscrit", tx: FieldValue.delete(), promo: FieldValue.delete(), mois: FieldValue.delete(), montant: FieldValue.delete() });
+      });
+      return;
+    }
+    if (tx.statut !== "terminee") return;
+
+    // Ce compte Paysera n'est plus "nouveau" : la reduction filleul lui est fermee, meme avec un autre compte
+    const mail = String(tx.emailPaysera || "").trim().toLowerCase();
+    if (mail && !mail.includes("/")) {
+      const promo = db.collection("promos").doc(PARRAIN_PROMO);
+      await db.runTransaction(async (tr) => {
+        const r = promo.collection("paysera").doc(mail);
+        const [a, b] = [await tr.get(promo), await tr.get(r)];
+        if (a.exists && !(b.exists && b.data().n >= 1)) tr.set(r, { n: 1, tx: txId });
+      });
+    }
+
+    const s0 = await suivi.get();
+    if (!s0.exists || s0.data().statut !== "inscrit") return;
+    const cfg = await parrainCfg();
+    if (!cfg || Number(tx.montantEur) < (Number(cfg.minEur) || 0)) return; // reste "inscrit"
+    const parrain = await db.collection("users").doc(s0.data().parrain).get();
+    let motif = await parrainRefus(tx, tx.userId, parrain, cfg);
+    const account = motif ? null : await getAuth().getUser(parrain.id).catch(() => null);
+    if (!motif && !(account && account.email)) motif = "bloque";
+    const code = "MERCI" + randomCode(6);
+    const end = new Date(Date.now() + (Number(cfg.jours) || 90) * 864e5);
+    const montant = Number(cfg.parrain) || 0;
+    await db.runTransaction(async (tr) => {
+      const s = await tr.get(suivi);
+      if (!s.exists || s.data().statut !== "inscrit") return;
+      if (motif) { tr.update(suivi, { statut: "refuse", motif: motif, tx: txId, finAt: FieldValue.serverTimestamp() }); return; }
+      const u = await tr.get(parrain.ref);
+      tr.set(db.collection("promos").doc(code), {
+        type: "dzd", val: montant, maxDzd: 0, minEur: Number(cfg.minEur) || 0, maxUses: 1, perClient: 1, perPay: 1, first: false,
+        pour: account.email.toLowerCase(), actif: true, uses: 0, start: null, end: Timestamp.fromDate(end), at: FieldValue.serverTimestamp(), auto: "parrain",
+      });
+      tr.update(suivi, { statut: "recompense", tx: txId, promo: code, montant: montant, mois: new Date().toISOString().slice(0, 7), finAt: FieldValue.serverTimestamp() });
+      const ar = u.data().lang === "ar";
+      const jour = end.toISOString().slice(0, 10).split("-").reverse().join("/");
+      const ami = s.data().filleul;
+      tr.update(parrain.ref, { personalNotifications: [{
+        id: "parrain-" + txId, type: "envoi", createdAt: Date.now(),
+        title: ar ? "ربحت تخفيض " + montant + " DZD" : "Vous avez gagné " + montant + " DZD",
+        message: ar
+          ? "أكمل صديقك " + ami + " تحويله. تخفيضك ينتظرك في طلبك القادم، إلى غاية " + jour + "."
+          : "Votre ami " + ami + " a terminé son échange. Votre réduction vous attend dans votre prochaine demande, jusqu’au " + jour + ".",
+      }, ...(u.data().personalNotifications || [])].slice(0, 50) });
+    });
   }
 );
 
