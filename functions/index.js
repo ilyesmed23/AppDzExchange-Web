@@ -38,9 +38,28 @@ exports.deleteUserAccount = functions.https.onCall(async (data, context) => {
     );
   }
 
-  await getFirestore().collection("users").doc(uid).delete().catch(() => {});
-  await getAuth().deleteUser(uid);
+  // Le compte d'abord : si ca echoue, la fiche reste visible dans l'admin et on peut recommencer
+  await getAuth().deleteUser(uid).catch((e) => { if (e.code !== "auth/user-not-found") throw e; });
+  await getFirestore().collection("users").doc(uid).delete();
   return { ok: true };
+});
+
+// Comptes de connexion qui n'ont pas de fiche client : invisibles dans la liste, mais leur e-mail reste pris
+exports.comptesSansFiche = functions.https.onCall(async (data, context) => {
+  if (!context.auth || context.auth.token.email !== ADMIN_EMAIL) {
+    throw new functions.https.HttpsError("permission-denied", "Reserve a l'administrateur.");
+  }
+  const fiches = new Set((await getFirestore().collection("users").select().get()).docs.map((d) => d.id));
+  const list = [];
+  let page;
+  do {
+    const r = await getAuth().listUsers(1000, page);
+    r.users.forEach((u) => {
+      if (!fiches.has(u.uid) && u.email !== ADMIN_EMAIL) list.push({ id: u.uid, email: u.email || "", cree: Date.parse(u.metadata.creationTime) || 0, vu: Date.parse(u.metadata.lastSignInTime) || 0 });
+    });
+    page = r.pageToken;
+  } while (page);
+  return { list: list.sort((a, b) => b.cree - a.cree).slice(0, 200) };
 });
 
 /* ──────────────────────────────────────────────────────────────────────
