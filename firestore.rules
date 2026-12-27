@@ -47,7 +47,8 @@ service cloud.firestore {
         && request.resource.data.createdAt is timestamp;
       allow update: if isAdmin()
         || (isOwner(uid)
-            && changed().hasOnly(['nom','emailPaysera','ccp','lang','lastNotifRead','loginHistory'])
+            && changed().hasOnly(['nom','emailPaysera','ccp','lang','lastNotifRead','loginHistory','mailInfo'])
+            && (!changed().hasAny(['mailInfo']) || request.resource.data.mailInfo is bool)
             && (!changed().hasAny(['nom']) || str(request.resource.data.nom, 100))
             && (!changed().hasAny(['emailPaysera']) || payseraOk(request.resource.data.emailPaysera))
             && (!changed().hasAny(['ccp']) || ccpOk(request.resource.data.ccp))
@@ -207,6 +208,9 @@ service cloud.firestore {
             || (request.resource.data.n == resource.data.n - 1 && using(request.resource.data.tx) && cancelling(request.resource.data.tx))));
       }
     }
+
+    // ── NOTIFICATIONS DE L'ADMIN AUX CLIENTS ──
+    match /envois/{id} { allow read, write: if isAdmin(); }
 
     // ── ANCIEN CHAT ── plus utilise
     match /conversations/{id} { allow read, write: if isAdmin(); }

@@ -5,6 +5,7 @@ const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { Resend } = require("resend");
 const { defineSecret } = require("firebase-functions/params");
 const { onDocumentUpdated, onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
 
 initializeApp();
 
@@ -124,7 +125,7 @@ async function chatMailTicket(event, from, readField, mailField) {
 // Petit gabarit HTML sobre, aux couleurs du site, avec un bouton vers l'espace perso.
 // Le detail (montant, motif, message complet, etc.) n'est jamais inclus dans l'email :
 // on incite l'utilisateur a se connecter sur son espace pour le consulter.
-function renderEmailHtml(lang, title, message, btnUrl, btnText) {
+function renderEmailHtml(lang, title, message, btnUrl, btnText, extraFooter) {
   const isAr = lang === "ar";
   const dir = isAr ? "rtl" : "ltr";
   const align = isAr ? "right" : "left";
@@ -145,7 +146,7 @@ function renderEmailHtml(lang, title, message, btnUrl, btnText) {
         "background:#1a56db;color:#ffffff;text-decoration:none;padding:12px 24px;" +
         'border-radius:8px;font-size:15px;font-weight:bold;">' + btnLabel + "</a>" +
       "</div>" +
-      '<p style="margin:16px 0 0;color:#8a92a6;font-size:12px;">' + footer + "</p>" +
+      '<p style="margin:16px 0 0;color:#8a92a6;font-size:12px;">' + footer + (extraFooter || "") + "</p>" +
     "</div>"
   );
 }
@@ -477,6 +478,157 @@ exports.onTicketUserMessage = onDocumentCreated(
       "Message : " + (msg.text || (msg.fileName ? "(fichier joint : " + msg.fileName + ")" : ""));
 
     await sendAdminNotification(" Nouveau message ticket support", "Nouveau message ticket", details);
+  }
+);
+
+/* ──────────────────────────────────────────────────────────────────────
+ * Notifications de l'admin aux clients (page "Notifications" de l'admin).
+ * L'admin cree envois/{id} ; ici on ecrit l'alerte dans l'espace des clients
+ * et on envoie les emails un par un.
+ * - Au plus ENVOI_DAILY emails au total ce jour-la : le reste de la limite Resend
+ *   (100/jour) est garde pour les confirmations et les echanges.
+ * - Ce qui n'est pas parti reste dans "reste" et repart tout seul (toutes les heures).
+ * - Pas d'email aux clients bloques, non confirmes, ou qui n'en veulent plus.
+ * ────────────────────────────────────────────────────────────────────── */
+const ENVOI_DAILY = 70;
+const ENVOI_MONTHLY = 2800;
+const ENVOI_GAP_MS = 600; // Resend limite le nombre d'envois par seconde
+const ENVOI_LEASE_MS = 6 * 60 * 1000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// '' = on peut envoyer, sinon la limite atteinte ("jour" ou "mois")
+async function envoiQuota() {
+  const snap = await getFirestore().collection("config").doc("resendUsage").get();
+  const d = snap.exists ? snap.data() : {};
+  const day = new Date().toISOString().slice(0, 10);
+  if (d.currentMonth === day.slice(0, 7) && (d.sentThisMonth || 0) >= ENVOI_MONTHLY) return "mois";
+  if (d.currentDay === day && (d.sentToday || 0) >= ENVOI_DAILY) return "jour";
+  return "";
+}
+const envoiText = (e, lang) => (lang === "ar" && e.texteAr)
+  ? { lang: "ar", title: e.titreAr || e.titre, text: e.texteAr }
+  : { lang: "fr", title: e.titre, text: e.texte };
+
+// Premiere etape : trouve les clients, ecrit l'alerte sur leur espace, prepare la liste d'emails
+async function envoiPrepare(ref, e) {
+  const db = getFirestore();
+  let users;
+  if (e.tous === true) users = (await db.collection("users").get()).docs;
+  else {
+    users = [];
+    const ids = [...new Set(e.uids || [])];
+    for (let i = 0; i < ids.length; i += 100) {
+      users.push(...await db.getAll(...ids.slice(i, i + 100).map((id) => db.collection("users").doc(id))));
+    }
+  }
+  users = users.filter((u) => u.exists && u.data().blocked !== true);
+  let site = 0;
+  if (e.site === true) {
+    const at = millis(e.createdAt) || Date.now();
+    for (let i = 0; i < users.length; i += 20) {
+      await Promise.all(users.slice(i, i + 20).map((u) => db.runTransaction(async (tr) => {
+        const s = await tr.get(u.ref);
+        if (!s.exists) return;
+        const list = s.data().personalNotifications || [];
+        if (list.some((n) => n.id === ref.id)) return; // deja ecrite
+        const t = envoiText(e, s.data().lang);
+        tr.update(u.ref, { personalNotifications: [{ id: ref.id, title: t.title, message: t.text, type: "envoi", createdAt: at }, ...list].slice(0, 50) });
+      })));
+    }
+    site = users.length;
+  }
+  const reste = [];
+  let sansMail = 0;
+  if (e.mail === true) {
+    for (let i = 0; i < users.length; i += 100) {
+      const part = users.slice(i, i + 100);
+      const found = await getAuth().getUsers(part.map((u) => ({ uid: u.id })));
+      const good = new Set(found.users.filter((a) => a.email && a.emailVerified && !a.disabled).map((a) => a.uid));
+      part.forEach((u) => { if (good.has(u.id) && u.data().mailInfo !== false) reste.push(u.id); else sansMail++; });
+    }
+  }
+  const up = { statut: reste.length ? "en_cours" : "termine", nbSite: site, nbMail: reste.length, sansMail: sansMail, envoyes: 0, echecs: 0, reste: reste };
+  // Si l'admin a arrete entre-temps, on ne relance pas
+  return db.runTransaction(async (tr) => {
+    const s = await tr.get(ref);
+    if (!s.exists || s.data().statut !== "nouveau") return false;
+    tr.update(ref, up);
+    return true;
+  });
+}
+
+async function envoiProcess(ref) {
+  const db = getFirestore();
+  // Un seul programme a la fois par envoi
+  const mine = await db.runTransaction(async (tr) => {
+    const s = await tr.get(ref);
+    if (!s.exists || !["nouveau", "en_cours"].includes(s.data().statut) || (s.data().verrou || 0) > Date.now()) return false;
+    tr.update(ref, { verrou: Date.now() + ENVOI_LEASE_MS });
+    return true;
+  });
+  if (!mine) return;
+  const stopAt = Date.now() + 4 * 60 * 1000;
+  let pause = "";
+  let tries = 0;
+  try {
+    let snap = await ref.get();
+    if (snap.data().statut === "nouveau" && !(await envoiPrepare(ref, snap.data()))) return;
+    while (Date.now() < stopAt) {
+      snap = await ref.get();
+      if (!snap.exists || snap.data().statut !== "en_cours") return;
+      const e = snap.data();
+      const uid = (e.reste || [])[0];
+      if (!uid) { await ref.update({ statut: "termine", finiAt: FieldValue.serverTimestamp() }); return; }
+      pause = await envoiQuota();
+      if (pause) return;
+      const u = await db.collection("users").doc(uid).get();
+      const a = u.exists ? await getAuth().getUser(uid).catch(() => null) : null;
+      if (!a || !a.email || u.data().blocked === true || u.data().mailInfo === false) {
+        await ref.update({ reste: FieldValue.arrayRemove(uid), sansMail: FieldValue.increment(1) });
+        continue;
+      }
+      const t = envoiText(e, u.data().lang);
+      const off = '<br><a href="' + SITE_URL + '/app.html?profil=1" style="color:#8a92a6;">' +
+        (t.lang === "ar" ? "إيقاف هذه الرسائل من ملفي الشخصي" : "Ne plus recevoir ces e-mails (dans votre profil)") + "</a>";
+      let error = null;
+      try {
+        // La cle evite un double envoi si le programme s'arrete juste apres l'envoi
+        const r = await getResend().emails.send({
+          from: SENDER, to: a.email, subject: String(t.title).replace(/\s+/g, " "),
+          html: renderEmailHtml(t.lang, escapeHtml(t.title), escapeHtml(t.text).replace(/\r?\n/g, "<br>"), "", "", off),
+        }, { idempotencyKey: "envoi-" + ref.id + "-" + uid });
+        error = r && r.error;
+      } catch (x) { error = { name: "exception", message: String(x && x.message) }; }
+      if (error && /quota/.test(error.name || "")) { pause = /month/.test(error.name) ? "mois" : "jour"; return; }
+      if (error) console.error("envoi error:", ref.id, error.name, error.message);
+      // Adresse refusee : on la compte en echec. Autre panne : 3 essais, puis on reprendra dans l'heure.
+      if (error && !/^(validation_error|invalid_)/.test(error.name || "")) {
+        if (++tries >= 3) return;
+        await sleep(2000);
+        continue;
+      }
+      tries = 0;
+      if (!error) await incrementResendCounter();
+      await ref.update({ reste: FieldValue.arrayRemove(uid), [error ? "echecs" : "envoyes"]: FieldValue.increment(1) });
+      await sleep(ENVOI_GAP_MS);
+    }
+  } finally {
+    await ref.update({ verrou: 0, pause: pause }).catch(() => {});
+  }
+}
+
+exports.onEnvoiCreated = onDocumentCreated(
+  { region: "europe-west1", timeoutSeconds: 300, document: "envois/{id}", secrets: [RESEND_API_KEY] },
+  async (event) => { if (event.data) await envoiProcess(event.data.ref); }
+);
+
+// Reprend ce qui reste (limite du jour atteinte, coupure...)
+exports.continueEnvois = onSchedule(
+  { region: "europe-west1", schedule: "every 60 minutes", timeoutSeconds: 300, secrets: [RESEND_API_KEY] },
+  async () => {
+    const s = await getFirestore().collection("envois").where("statut", "in", ["nouveau", "en_cours"]).get();
+    const docs = s.docs.sort((a, b) => millis(a.data().createdAt) - millis(b.data().createdAt));
+    if (docs.length) await envoiProcess(docs[0].ref); // le plus ancien d'abord, les autres suivent
   }
 );
 
