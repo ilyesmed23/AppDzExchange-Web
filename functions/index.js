@@ -141,33 +141,56 @@ async function chatMailTicket(event, from, readField, mailField) {
   }
 }
 
-// Petit gabarit HTML sobre, aux couleurs du site, avec un bouton vers l'espace perso.
-// Le detail (montant, motif, message complet, etc.) n'est jamais inclus dans l'email :
-// on incite l'utilisateur a se connecter sur son espace pour le consulter.
-function renderEmailHtml(lang, title, message, btnUrl, btnText, extraFooter) {
-  const isAr = lang === "ar";
-  const dir = isAr ? "rtl" : "ltr";
-  const align = isAr ? "right" : "left";
-  const btnLabel = btnText || (isAr ? "الدخول إلى مساحتي الشخصية" : "Accéder à mon espace");
-  const btnHref = escapeHtml(btnUrl || (SITE_URL + "/auth.html"));
-  const footer = isAr
-    ? "AppDz Exchange — هذه رسالة آلية، الرجاء عدم الرد عليها."
-    : "AppDz Exchange — Ceci est un message automatique, merci de ne pas y répondre.";
-  return (
-    '<div dir="' + dir + '" style="direction:' + dir + ';text-align:' + align + ';' +
-    'font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;' +
-    'background:#f4f6fb;padding:24px;border-radius:12px;">' +
-      '<div style="background:#ffffff;border-radius:10px;padding:24px;' +
-      'box-shadow:0 2px 8px rgba(0,0,0,0.06);">' +
-        '<h2 style="margin:0 0 12px;color:#1a2b4c;font-size:20px;">' + title + "</h2>" +
-        '<p style="margin:0 0 20px;color:#3a4356;font-size:15px;line-height:1.6;">' + message + "</p>" +
-        '<a href="' + btnHref + '" target="_blank" style="display:inline-block;' +
-        "background:#1a56db;color:#ffffff;text-decoration:none;padding:12px 24px;" +
-        'border-radius:8px;font-size:15px;font-weight:bold;">' + btnLabel + "</a>" +
-      "</div>" +
-      '<p style="margin:16px 0 0;color:#8a92a6;font-size:12px;">' + footer + (extraFooter || "") + "</p>" +
-    "</div>"
-  );
+// Modele unique de tous les emails, aux couleurs du site (memes couleurs que src/index.css).
+// Tableaux + styles dans les balises : seule facon d'avoir le meme rendu dans Gmail, Outlook, iPhone...
+// Pour les clients, le detail (montant, motif, message) n'est jamais dans l'email : il est dans leur espace.
+// title, html, note et rows doivent deja etre proteges avec escapeHtml.
+const MAIL_TONE = { sun: "#ffc93c", ok: "#4be3a4", bad: "#ff8f6b" };
+function mailLayout({ lang, tone, tag, title, html, rows, btnUrl, btnText, note, footer }) {
+  const ar = lang === "ar";
+  const dir = ar ? "rtl" : "ltr";
+  const side = ar ? "right" : "left";
+  const font = "font-family:'Readex Pro','Segoe UI',Tahoma,Arial,sans-serif;";
+  const color = MAIL_TONE[tone] || MAIL_TONE.sun;
+  const table = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"';
+  const lines = (rows || []).filter((r) => r[1]).map((r, i) =>
+    '<tr><td style="' + font + "padding:12px 0;" + (i ? "border-top:1px solid #1c2d5e;" : "") + 'font-size:14px;line-height:1.5;color:#a9b7dc;text-align:' + side + ';">' + r[0] +
+    '<br><span style="font-size:16px;font-weight:bold;color:#f4f7ff;word-break:break-word;">' + r[1] + "</span></td></tr>").join("");
+  return '<!DOCTYPE html><html lang="' + (ar ? "ar" : "fr") + '" dir="' + dir + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark"><title>' + title + "</title></head>" +
+    '<body style="margin:0;padding:0;background:#070d1f;" bgcolor="#070d1f">' +
+    table + ' bgcolor="#070d1f" style="background:#070d1f;"><tr><td align="center" style="padding:28px 14px;">' +
+    table + ' dir="' + dir + '" style="max-width:520px;">' +
+      // Logo
+      '<tr><td align="' + side + '" style="padding:0 6px 20px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" dir="ltr"><tr>' +
+        '<td><img src="' + SITE_URL + '/logo-mail.png" width="44" height="44" alt="" style="display:block;border:0;"></td>' +
+        '<td style="' + font + 'padding-left:10px;font-size:20px;font-weight:bold;color:#f4f7ff;">AppDz Exchange</td></tr></table></td></tr>' +
+      // Titre
+      '<tr><td bgcolor="#2b4eea" style="background:#2b4eea;border-radius:28px 28px 0 0;padding:28px 26px;text-align:' + side + ';">' +
+        '<span style="' + font + "display:inline-block;background:" + color + ';color:#070d1f;border-radius:20px;padding:6px 14px;font-size:13px;font-weight:bold;">' + tag + "</span>" +
+        '<h1 style="' + font + 'margin:16px 0 0;font-size:27px;line-height:1.3;font-weight:bold;color:#ffffff;">' + title + "</h1></td></tr>" +
+      // Texte, details, bouton
+      '<tr><td bgcolor="#0d1733" style="background:#0d1733;border-radius:0 0 28px 28px;padding:26px;text-align:' + side + ';">' +
+        (html ? '<p style="' + font + 'margin:0 0 22px;font-size:16px;line-height:1.7;color:#dfe6fb;">' + html + "</p>" : "") +
+        (lines ? table + ' bgcolor="#132046" style="background:#132046;border-radius:20px;margin:0 0 22px;"><tr><td style="padding:6px 20px;">' + table + ">" + lines + "</table></td></tr></table>" : "") +
+        table + '><tr><td align="center" bgcolor="#ffc93c" style="background:#ffc93c;border-radius:30px;">' +
+          '<a href="' + escapeHtml(btnUrl) + '" target="_blank" style="' + font + 'display:block;padding:17px 20px;font-size:17px;font-weight:bold;color:#070d1f;text-decoration:none;border-radius:30px;">' + btnText + "</a></td></tr></table>" +
+        (note ? '<p style="' + font + 'margin:20px 0 0;font-size:14px;line-height:1.6;color:#a9b7dc;">' + note + "</p>" : "") + "</td></tr>" +
+      '<tr><td style="' + font + 'padding:20px 10px 0;font-size:13px;line-height:1.7;color:#a9b7dc;text-align:center;">' + footer + "</td></tr>" +
+    "</table></td></tr></table></body></html>";
+}
+const MAIL_LINK = 'style="color:#ffc93c;text-decoration:underline;"';
+
+// Email a un client. o : { tone, tag, btnUrl, btnText, note, extraFooter }
+function renderEmailHtml(lang, title, message, o) {
+  const ar = lang === "ar";
+  o = o || {};
+  return mailLayout({
+    lang, title, html: message, tone: o.tone, tag: o.tag || (ar ? "رسالة" : "Message"),
+    btnUrl: o.btnUrl || SITE_URL + "/app.html", btnText: o.btnText || (ar ? "فتح مساحتي" : "Ouvrir mon espace"), note: o.note,
+    footer: (ar ? "رسالة آلية، الرجاء عدم الرد عليها." : "Message automatique, merci de ne pas y répondre.") +
+      '<br><a href="' + SITE_URL + '" ' + MAIL_LINK + ">appdzexchange.com</a>" + (o.extraFooter || ""),
+  });
 }
 
 // Compteur d'envois Resend (jour + mois), pour suivre le forfait gratuit
@@ -199,14 +222,14 @@ async function incrementResendCounter() {
   }
 }
 
-async function sendUserNotification(to, lang, subject, title, message) {
+async function sendUserNotification(to, lang, subject, title, message, o) {
   if (!to) return;
   try {
     const result = await getResend().emails.send({
       from: SENDER,
       to: to,
       subject: subject,
-      html: renderEmailHtml(lang, title, message)
+      html: renderEmailHtml(lang, title, message, o)
     });
     if (result && result.error) {
       console.error("sendUserNotification error:", result.error);
@@ -278,17 +301,19 @@ exports.sendVerificationEmail = functions
     await ref.set({ at: Date.now() });
     const isAr = lang === "ar";
     const subject = isAr ? "تأكيد عنوان بريدك الإلكتروني — AppDz Exchange" : "Confirmez votre adresse e-mail — AppDz Exchange";
-    const title = isAr ? "تأكيد عنوان بريدك الإلكتروني" : "Confirmez votre adresse e-mail";
+    const title = isAr ? "أكّد بريدك الإلكتروني" : "Confirmez votre e-mail";
     const message = isAr
-      ? "شكراً لتسجيلك في AppDz Exchange. اضغط على الزر أدناه لتأكيد عنوان بريدك الإلكتروني وتفعيل حسابك. إذا لم تقم بإنشاء هذا الحساب فتجاهل هذه الرسالة."
-      : "Merci de votre inscription sur AppDz Exchange. Cliquez sur le bouton ci-dessous pour confirmer votre adresse e-mail et activer votre compte. Si vous n'êtes pas à l'origine de cette inscription, ignorez ce message.";
-    const btn = isAr ? "تأكيد بريدي الإلكتروني" : "Confirmer mon e-mail";
+      ? "شكراً لتسجيلك في AppDz Exchange. اضغط على الزر لتأكيد عنوانك وبدء تحويلاتك."
+      : "Merci de votre inscription sur AppDz Exchange. Appuyez sur le bouton pour confirmer votre adresse et commencer à échanger.";
 
     const result = await getResend().emails.send({
       from: SENDER,
       to: user.email,
       subject: subject,
-      html: renderEmailHtml(lang, title, message, actionUrl, btn),
+      html: renderEmailHtml(lang, title, message, {
+        tag: isAr ? "مرحباً بك" : "Bienvenue", btnUrl: actionUrl, btnText: isAr ? "تأكيد بريدي" : "Confirmer mon e-mail",
+        note: isAr ? "لم تنشئ هذا الحساب؟ تجاهل هذه الرسالة." : "Vous n’avez pas créé ce compte ? Ignorez ce message.",
+      }),
     });
     if (result && result.error) {
       console.error("sendVerificationEmail error:", result.error);
@@ -298,38 +323,95 @@ exports.sendVerificationEmail = functions
     return { ok: true, email: user.email };
   });
 
+// Mot de passe oublie. Appelable sans compte, donc : on ne dit jamais si l'adresse existe,
+// 1 email par minute et 5 par jour pour un compte, 30 par jour en tout. Au-dela, le site
+// utilise l'envoi de Google (src/fb.ts), qui ne consomme pas le forfait Resend.
+const RESET_ACCOUNT_DAILY = 5;
+const RESET_DAILY = 30;
+exports.sendResetEmail = functions
+  .runWith({ secrets: [RESEND_API_KEY] })
+  .https.onCall(async (data) => {
+    const email = data && typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+    const lang = data && data.lang === "ar" ? "ar" : "fr";
+    if (!email || email.length > 200 || !email.includes("@")) throw new functions.https.HttpsError("invalid-argument", "Adresse invalide.");
+    const db = getFirestore();
+    const day = new Date().toISOString().slice(0, 10);
+    const all = db.collection("verifMail").doc("_reset");
+    const [a, q] = await Promise.all([all.get(), db.collection("config").doc("resendUsage").get()]);
+    const full = (x) => x.exists && x.data().day === day && x.data().n >= RESET_DAILY;
+    if (full(a) || (q.exists && q.data().currentDay === day && (q.data().sentToday || 0) >= 95)) {
+      throw new functions.https.HttpsError("unavailable", "Limite du jour atteinte.");
+    }
+    const user = await getAuth().getUserByEmail(email).catch(() => null);
+    if (!user || user.disabled) return { ok: true };
+    const mine = db.collection("verifMail").doc("reset_" + user.uid);
+    const go = await db.runTransaction(async (tr) => {
+      const [x, y] = [await tr.get(mine), await tr.get(all)];
+      const n = x.exists && x.data().day === day ? x.data().n : 0;
+      if (full(y) || n >= RESET_ACCOUNT_DAILY || (x.exists && Date.now() - x.data().at < VERIF_COOLDOWN_MS)) return false;
+      tr.set(mine, { at: Date.now(), day: day, n: n + 1 });
+      tr.set(all, { day: day, n: (y.exists && y.data().day === day ? y.data().n : 0) + 1 });
+      return true;
+    });
+    if (!go) return { ok: true };
+    const link = await getAuth().generatePasswordResetLink(user.email, { url: SITE_URL + "/email-action.html?lang=" + lang, handleCodeInApp: true });
+    const code = new URL(link).searchParams.get("oobCode");
+    const ar = lang === "ar";
+    const result = await getResend().emails.send({
+      from: SENDER, to: user.email,
+      subject: ar ? "كلمة مرور جديدة — AppDz Exchange" : "Nouveau mot de passe — AppDz Exchange",
+      html: renderEmailHtml(lang, ar ? "اختر كلمة مرور جديدة" : "Choisissez un nouveau mot de passe",
+        ar ? "طلبت تغيير كلمة مرورك. اضغط على الزر لاختيار كلمة جديدة." : "Vous avez demandé à changer votre mot de passe. Appuyez sur le bouton pour en choisir un nouveau.", {
+          tag: ar ? "كلمة المرور" : "Mot de passe", btnText: ar ? "اختيار كلمة المرور" : "Choisir mon mot de passe",
+          btnUrl: SITE_URL + "/email-action.html?mode=resetPassword&oobCode=" + encodeURIComponent(code) + "&lang=" + lang,
+          note: ar ? "الرابط صالح لمدة ساعة. لم تطلب ذلك؟ تجاهل هذه الرسالة، كلمة مرورك لم تتغير." : "Ce lien est valable une heure. Ce n’était pas vous ? Ignorez ce message, votre mot de passe ne change pas.",
+        }),
+    }).catch((e) => ({ error: e }));
+    if (result && result.error) {
+      console.error("sendResetEmail error:", result.error);
+      throw new functions.https.HttpsError("unavailable", "Envoi impossible.");
+    }
+    await incrementResendCounter();
+    return { ok: true };
+  });
+
 // Textes bilingues pour chaque changement de statut de transfert.
 // {nom} est remplace par le prenom/nom de l'utilisateur.
 const TRANSFER_NOTICES = {
   approuvee: {
-    fr: { subject: "Votre demande de transfert est acceptée ✅", title: "Demande acceptée",
-      msg: "Bonjour {nom}, votre demande de transfert a été acceptée. Vous pouvez maintenant effectuer le virement et envoyer votre preuve depuis votre espace personnel." },
-    ar: { subject: "تمت الموافقة على طلب التحويل ✅", title: "تمت الموافقة على الطلب",
-      msg: "مرحباً {nom}، تمت الموافقة على طلب التحويل الخاص بك. يمكنك الآن إجراء التحويل وإرسال الإثبات من مساحتك الشخصية." }
+    tone: "sun",
+    fr: { subject: "Demande acceptée : vous pouvez payer", tag: "À vous de payer", title: "Votre demande est acceptée", btn: "Payer maintenant",
+      msg: "Bonjour {nom},<br>faites votre virement BaridiMob, puis envoyez la capture depuis votre espace. Le CCP et le montant exact y sont affichés." },
+    ar: { subject: "تم قبول طلبك: يمكنك الدفع", tag: "حان دورك للدفع", title: "تم قبول طلبك", btn: "الدفع الآن",
+      msg: "مرحباً {nom}،<br>قم بالتحويل عبر بريدي موب ثم أرسل صورة الوصل من مساحتك. ستجد هناك رقم CCP والمبلغ الدقيق." }
   },
   terminee: {
-    fr: { subject: "Votre transfert est terminé 🏁", title: "Transfert terminé",
-      msg: "Bonjour {nom}, votre transfert a été finalisé. Connectez-vous à votre espace personnel pour consulter la preuve de paiement." },
-    ar: { subject: "تم إنهاء تحويلك 🏁", title: "تم إنهاء التحويل",
-      msg: "مرحباً {nom}، تم إنهاء عملية التحويل الخاصة بك. يرجى الدخول إلى مساحتك الشخصية للاطلاع على إثبات الدفع." }
+    tone: "ok",
+    fr: { subject: "Vos euros sont envoyés", tag: "Terminé", title: "Vos euros sont envoyés", btn: "Voir ma preuve",
+      msg: "Bonjour {nom},<br>votre échange est terminé. La preuve de paiement est dans votre espace. Merci de votre confiance." },
+    ar: { subject: "تم إرسال اليورو", tag: "مكتمل", title: "تم إرسال اليورو إليك", btn: "عرض إثبات الدفع",
+      msg: "مرحباً {nom}،<br>اكتمل تحويلك. إثبات الدفع موجود في مساحتك. شكراً لثقتك." }
   },
   rejetee: {
-    fr: { subject: "Votre transfert a été rejeté ❌", title: "Transfert rejeté",
-      msg: "Bonjour {nom}, votre demande de transfert a été rejetée. Connectez-vous à votre espace personnel pour connaître le motif." },
-    ar: { subject: "تم رفض تحويلك ❌", title: "تم رفض التحويل",
-      msg: "مرحباً {nom}، تم رفض طلب التحويل الخاص بك. يرجى الدخول إلى مساحتك الشخصية لمعرفة السبب." }
+    tone: "bad",
+    fr: { subject: "Votre demande est refusée", tag: "Refusée", title: "Votre demande est refusée", btn: "Voir le motif",
+      msg: "Bonjour {nom},<br>nous n’avons pas pu accepter votre demande. Le motif est dans votre espace." },
+    ar: { subject: "تم رفض طلبك", tag: "مرفوض", title: "تم رفض طلبك", btn: "معرفة السبب",
+      msg: "مرحباً {nom}،<br>لم نتمكن من قبول طلبك. ستجد السبب في مساحتك." }
   },
   manque_info: {
-    fr: { subject: "Information manquante sur votre transfert ⚠️", title: "Information manquante",
-      msg: "Bonjour {nom}, il manque une information pour traiter votre transfert. Connectez-vous à votre espace personnel pour voir ce qui est demandé." },
-    ar: { subject: "معلومات ناقصة بخصوص تحويلك ⚠️", title: "معلومات ناقصة",
-      msg: "مرحباً {nom}، هناك معلومة ناقصة لمعالجة تحويلك. يرجى الدخول إلى مساحتك الشخصية لمعرفة المطلوب." }
+    tone: "sun",
+    fr: { subject: "Il manque une information pour votre échange", tag: "Action demandée", title: "Il manque une information", btn: "Voir la demande",
+      msg: "Bonjour {nom},<br>il nous manque une information pour continuer votre échange. Ouvrez votre espace pour voir laquelle." },
+    ar: { subject: "معلومة ناقصة بخصوص تحويلك", tag: "مطلوب منك", title: "هناك معلومة ناقصة", btn: "عرض المطلوب",
+      msg: "مرحباً {nom}،<br>تنقصنا معلومة لإكمال تحويلك. افتح مساحتك لمعرفة المطلوب." }
   },
   annulee: {
-    fr: { subject: "Votre transfert a été annulé 🚫", title: "Transfert annulé",
-      msg: "Bonjour {nom}, votre transfert a été annulé. Connectez-vous à votre espace personnel pour plus de détails." },
-    ar: { subject: "تم إلغاء تحويلك 🚫", title: "تم إلغاء التحويل",
-      msg: "مرحباً {nom}، تم إلغاء تحويلك. يرجى الدخول إلى مساحتك الشخصية لمزيد من التفاصيل." }
+    tone: "bad",
+    fr: { subject: "Votre échange est annulé", tag: "Annulé", title: "Votre échange est annulé", btn: "Ouvrir mon espace",
+      msg: "Bonjour {nom},<br>votre échange a été annulé. Les détails sont dans votre espace." },
+    ar: { subject: "تم إلغاء تحويلك", tag: "ملغى", title: "تم إلغاء تحويلك", btn: "فتح مساحتي",
+      msg: "مرحباً {nom}،<br>تم إلغاء تحويلك. ستجد التفاصيل في مساحتك." }
   },
 };
 
@@ -366,7 +448,7 @@ exports.onTransferStatusChanged = onDocumentUpdated(
     const nom = escapeHtml(after.nomUser || after.nom || "");
     const to = after.email || "";
     await sendUserNotification(
-      to, lang, t.subject, t.title, t.msg.replace("{nom}", nom)
+      to, lang, t.subject, t.title, t.msg.replace(/ ?\{nom\}/, () => nom ? " " + nom : ""), { tone: notice.tone, tag: t.tag, btnText: t.btn }
     );
   }
 );
@@ -396,14 +478,16 @@ exports.onTicketAdminReply = onDocumentCreated(
     const nom = escapeHtml(ticket.nom || "");
     const objet = escapeHtml(ticket.objet || "");
     const to = ticket.email || "";
+    const about = objet ? " « " + objet + " »" : "";
+    const hi = nom ? " " + nom : "";
     const texts = {
-      fr: { subject: "Nouvelle réponse à votre ticket 💬", title: "Nouvelle réponse",
-        msg: "Bonjour " + nom + ", vous avez reçu une nouvelle réponse concernant votre ticket « " + objet + " ». Connectez-vous à votre espace personnel pour la lire." },
-      ar: { subject: "رد جديد على تذكرتك 💬", title: "رد جديد",
-        msg: "مرحباً " + nom + "، وصلك رد جديد بخصوص تذكرتك « " + objet + " ». يرجى الدخول إلى مساحتك الشخصية لقراءته." }
+      fr: { subject: "Nous avons répondu à votre message", title: "Nous vous avons répondu", tag: "Support", btn: "Lire la réponse",
+        msg: "Bonjour" + hi + ",<br>vous avez une nouvelle réponse dans votre conversation" + about + "." },
+      ar: { subject: "لقد أجبنا على رسالتك", title: "لقد أجبناك", tag: "الدعم", btn: "قراءة الرد",
+        msg: "مرحباً" + hi + "،<br>لديك رد جديد في محادثتك" + about + "." }
     };
     const t = texts[lang] || texts.fr;
-    await sendUserNotification(to, lang, t.subject, t.title, t.msg);
+    await sendUserNotification(to, lang, t.subject, t.title, t.msg, { tag: t.tag, btnText: t.btn });
   }
 );
 
@@ -414,29 +498,22 @@ exports.onTicketAdminReply = onDocumentCreated(
  * auth.html / app.html).
  *  */
 
-function renderAdminEmailHtml(title, message) {
-  return (
-    '<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;' +
-    'background:#f4f6fb;padding:24px;border-radius:12px;">' +
-      '<div style="background:#ffffff;border-radius:10px;padding:24px;' +
-      'box-shadow:0 2px 8px rgba(0,0,0,0.06);">' +
-        '<h2 style="margin:0 0 12px;color:#1a2b4c;font-size:20px;">' + escapeHtml(title) + "</h2>" +
-        '<p style="margin:0 0 20px;color:#3a4356;font-size:14px;line-height:1.7;white-space:pre-line;">' + escapeHtml(message) + "</p>" +
-        '<a href="' + SITE_URL + '/admin.html" target="_blank" style="display:inline-block;' +
-        "background:#1a56db;color:#ffffff;text-decoration:none;padding:12px 24px;" +
-        'border-radius:8px;font-size:15px;font-weight:bold;">Ouvrir l\'espace admin</a>' +
-      "</div>" +
-    "</div>"
-  );
+// m : { tag, title, rows, tab (onglet de l'admin), btn }
+function renderAdminEmailHtml(m) {
+  return mailLayout({
+    lang: "fr", tag: m.tag, title: escapeHtml(m.title), tone: m.tone,
+    rows: m.rows.map((r) => [r[0], escapeHtml(r[1]).replace(/\r?\n/g, "<br>")]),
+    btnUrl: SITE_URL + "/admin.html#" + m.tab, btnText: m.btn, footer: "E-mail réservé à l’administrateur.",
+  });
 }
 
-async function sendAdminNotification(subject, title, message) {
+async function sendAdminNotification(subject, m) {
   try {
     const result = await getResend().emails.send({
       from: SENDER,
       to: ADMIN_EMAIL,
       subject: subject,
-      html: renderAdminEmailHtml(title, message)
+      html: renderAdminEmailHtml(m)
     });
     if (result && result.error) {
       console.error("sendAdminNotification error:", result.error);
@@ -448,18 +525,19 @@ async function sendAdminNotification(subject, title, message) {
   }
 }
 
+// Un sujet d'email tient sur une ligne
+const oneLine = (v) => String(v || "").replace(/\s+/g, " ").trim().slice(0, 60);
+
 // Notifie l'ADMIN qu'un nouvel utilisateur vient de s'inscrire.
 exports.onNewUserRegistered = onDocumentCreated(
   { region: "europe-west1", document: "users/{uid}", secrets: [RESEND_API_KEY] },
   async (event) => {
     const u = event.data.data();
     if (!u) return;
-    const details =
-      "Nom : " + (u.nom || "") + "\n" +
-      "Email : " + (u.email || "") + "\n" +
-      "Email Paysera : " + (u.emailPaysera || "") + "\n" +
-      "CCP : " + (u.ccp || "");
-    await sendAdminNotification(" Nouvelle inscription", "Nouvelle inscription", details);
+    await sendAdminNotification("Nouvelle inscription" + (u.nom ? " : " + oneLine(u.nom) : ""), {
+      tag: "Inscription", title: "Nouveau client", tone: "ok", tab: "users", btn: "Voir mes clients",
+      rows: [["Nom", u.nom], ["E-mail", u.email], ["Paysera", u.emailPaysera], ["CCP", u.ccp]],
+    });
   }
 );
 
@@ -469,13 +547,13 @@ exports.onNewTransferRequest = onDocumentCreated(
   async (event) => {
     const tx = event.data.data();
     if (!tx) return;
-    const details =
-      "Nom : " + (tx.nomUser || "") + "\n" +
-      "Email : " + (tx.email || "") + "\n" +
-      "CCP : " + (tx.ccpUser || "") + "\n" +
-      "Email Paysera : " + (tx.emailPaysera || "") + "\n" +
-      "Montant : " + (tx.montantEur || "") + " EUR (" + (tx.montantDzd || "") + " DZD, taux " + (tx.taux || "") + ")";
-    await sendAdminNotification("Nouvelle demande de transfert à valider", "Nouvelle demande à valider", details);
+    const eur = String(tx.montantEur || "").replace(".", ",") + " €";
+    const dzd = String(tx.montantDzd || "").replace(/\B(?=(\d{3})+$)/g, "\u00a0") + " DZD";
+    await sendAdminNotification("Demande à valider : " + eur + (tx.nomUser ? ", " + oneLine(tx.nomUser) : ""), {
+      tag: "À valider", title: "Nouvelle demande de " + eur, tab: "home", btn: "Valider la demande",
+      rows: [["Le client paie", dzd], ["Il reçoit", eur], ["Taux", tx.taux && "1 € = " + String(tx.taux).replace(".", ",") + " DZD"],
+        ["Code promo", tx.promo && tx.promo + " (−" + tx.remise + " DZD)"], ["Nom", tx.nomUser], ["E-mail", tx.email], ["Paysera", tx.emailPaysera], ["CCP", tx.ccpUser]],
+    });
   }
 );
 
@@ -490,13 +568,10 @@ exports.onTicketUserMessage = onDocumentCreated(
     const ticket = await chatMailTicket(event, "user", "readByAdmin", "lastAdminMailAt");
     if (!ticket) return;
 
-    const details =
-      "De : " + (ticket.nom || "") + "\n" +
-      "Email : " + (ticket.email || "") + "\n" +
-      (ticket.objet ? "Objet : " + ticket.objet + "\n" : "") +
-      "Message : " + (msg.text || (msg.fileName ? "(fichier joint : " + msg.fileName + ")" : ""));
-
-    await sendAdminNotification(" Nouveau message ticket support", "Nouveau message ticket", details);
+    await sendAdminNotification("Nouveau message" + (ticket.nom ? " de " + oneLine(ticket.nom) : ""), {
+      tag: "Message", title: "Nouveau message client", tab: "msgs", btn: "Répondre",
+      rows: [["De", ticket.nom], ["E-mail", ticket.email], ["Objet", ticket.objet], ["Message", msg.text || (msg.fileName ? "Fichier joint : " + msg.fileName : "Fichier joint")]],
+    });
   }
 );
 
@@ -607,14 +682,14 @@ async function envoiProcess(ref) {
         continue;
       }
       const t = envoiText(e, u.data().lang);
-      const off = '<br><a href="' + SITE_URL + '/app.html?profil=1" style="color:#8a92a6;">' +
+      const off = '<br><a href="' + SITE_URL + '/app.html?profil=1" ' + MAIL_LINK + ">" +
         (t.lang === "ar" ? "إيقاف هذه الرسائل من ملفي الشخصي" : "Ne plus recevoir ces e-mails (dans votre profil)") + "</a>";
       let error = null;
       try {
         // La cle evite un double envoi si le programme s'arrete juste apres l'envoi
         const r = await getResend().emails.send({
           from: SENDER, to: a.email, subject: String(t.title).replace(/\s+/g, " "),
-          html: renderEmailHtml(t.lang, escapeHtml(t.title), escapeHtml(t.text).replace(/\r?\n/g, "<br>"), "", "", off),
+          html: renderEmailHtml(t.lang, escapeHtml(t.title), escapeHtml(t.text).replace(/\r?\n/g, "<br>"), { extraFooter: off }),
         }, { idempotencyKey: "envoi-" + ref.id + "-" + uid });
         error = r && r.error;
       } catch (x) { error = { name: "exception", message: String(x && x.message) }; }
